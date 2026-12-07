@@ -13,11 +13,25 @@ SISTEMA OPERATIVO  -  (verificado)
 ----------------------------------
 ■	Windows 10 u 11, 64 bits.   OBLIGATORIO
 
-Motivo: el launcher usa funciones propias de Windows (lectura de la memoria del equipo, lanzamiento de procesos) y descarga los componentes de Java y las librerías nativas para "windows-x64". Las versiones recientes de Minecraft usan Java 21 o 25, que también piden Windows 10 o superior.
+Motivo: el launcher usa funciones propias de Windows (lectura de la memoria del equipo, cifrado DPAPI de credenciales, registro de Windows, lanzamiento de procesos) y descarga los componentes de Java y las librerías nativas para "windows-x64" / arquitectura Windows correspondiente. Las versiones recientes de Minecraft usan Java 21 o 25, que también piden Windows 10 o superior.
 
 Aun no se ha probado el launcher en: macOS, Linux, Windows de 32 bits ni Windows en equipos ARM.
 
-HARDWARE PARA JUGAR - (fuente: Mojang, página actualizada el 21/07/2026)
+CUENTAS Y MODOS DE JUEGO  -  (verificado)
+-----------------------------------------
+■	Cuenta Microsoft (OAuth Device Code): permite iniciar sesión con cuenta oficial mediante código en microsoft.com/link (Xbox Live -> XSTS -> Minecraft), mostrando gamertag y avatar (de Xbox o de la skin) y cifrando el refresh token en disco con DPAPI de Windows.
+
+■	Modo offline: permite jugar ingresando un nombre de usuario local y genera un UUID offline determinista (OfflinePlayer:<nick>). Los servidores con verificación de cuenta oficial no aceptan este modo.
+
+PERFILES DE JUEGO  -  (verificado)
+-----------------------------------
+■	Cada perfil tiene su propia carpeta de juego en %APPDATA%\.minecraft\Pipolauncher\profiles\<id>\game\ (mods, mundos/saves, resourcepacks, opciones y configuraciones separadas), compartiendo en .minecraft los archivos pesados (versions, libraries, assets, runtime y natives).
+
+■	Se pueden crear, editar (nombre, versión con filtros por tipo o mods, y parámetros extra de JVM o juego), eliminar y abrir su carpeta desde el launcher.
+
+■	Al crear un perfil, se importan automáticamente datos base (options.txt, optionsof.txt, servers.dat, resourcepacks) si existen y no superan el límite de tamaño, y se consulta si se desean copiar los mundos de .minecraft\saves (excepto en versiones anteriores a 1.6, que usan .minecraft directamente).
+
+HARDWARE PARA JUGAR  -  (fuente: Mojang, página actualizada el 21/07/2026)
 ------------------------------------------------------------------------
 El launcher en sí consume muy poco. Lo que pesa es Minecraft, y sus requisitos dependen de la versión que elijas.
 
@@ -58,42 +72,50 @@ Esto se puede cambiar en el engranaje, arriba a la derecha.
 
 ESPACIO EN DISCO  -  (orientativo)
 ----------------------------------
-Todo se guarda en:  %APPDATA%\.minecraft (la configuración y los logs, en la subcarpeta Pipolauncher)
+Todo se guarda en:  %APPDATA%\.minecraft (la configuración, cuentas, perfiles y logs, en la subcarpeta Pipolauncher)
 
-■	Launcher, configuración y logs: unos pocos MB.
+■	Launcher, configuración, perfiles y logs: unos pocos MB (más lo que ocupen los mods o mundos guardados en cada perfil).
 
-■	Java: se instala por separado cada runtime (8, 16, 17, 21, 25). En el primer inicio se instalan todos: unos 1 GB en total, aproximadamente.
+■	Java: runtimes oficiales de Mojang (8, 16, 17, 21, 25) y, si hace falta para instaladores de mods en el sistema, Eclipse Temurin en Pipolauncher\java. Según lo instalado, puede sumar alrededor de 1 GB o más.
 
-■	Cada versión de Minecraft: el juego (~20-30 MB) más sus librerías. Los recursos (sonidos, idiomas, texturas) se comparten entre versiones y pueden llegar a varios cientos de MB).
+■	Cada versión de Minecraft: el juego (~20-30 MB) más sus librerías. Los recursos (sonidos, idiomas, texturas) se comparten entre versiones y pueden llegar a varios cientos de MB.
 
   Recomendado: al menos 5 GB libres para empezar y 10 GB o más si
-  vas a instalar muchas versiones. Un SSD acelera mucho la carga.
-  
+  vas a instalar muchas versiones o perfiles con mods. Un SSD acelera mucho la carga.
+
 CONEXIÓN A INTERNET  -  (verificado)
 ------------------------------------
-■	Hace falta para el primer inicio y para descargar versiones marcadas con [+].
+■	Hace falta para el primer inicio, para iniciar sesión con cuenta Microsoft, para buscar/descargar actualizaciones del launcher y para descargar versiones marcadas con [+].
 
-■	Para jugar versiones ya instaladas NO hace falta: el launcher usa la última lista de versiones guardada.
+■	Para jugar versiones ya instaladas en modo offline NO hace falta: el launcher usa la última lista de versiones guardada.
 
 ■	Se recomienda una conexión de 10 Mbps o más para las descargas.
 
-■	Si un firewall, proxy o antivirus bloquea las descargas, hay que permitir el acceso HTTPS (puerto 443) a estos dominios de Mojang. Los tres primeros están escritos en el launcher; los otros dos son los que suelen usar las listas de Mojang para el juego y las librerías, y pueden cambiar con el tiempo:
+■	Si un firewall, proxy o antivirus bloquea las descargas o funciones del launcher, hay que permitir el acceso HTTPS (puerto 443) a estos dominios:
 
          		piston-meta.mojang.com
          		launchermeta.mojang.com
          		resources.download.minecraft.net
          		piston-data.mojang.com
          		libraries.minecraft.net
+         		api.github.com
+         		api.adoptium.net
+         		login.microsoftonline.com
+         		user.auth.xboxlive.com
+         		xsts.auth.xboxlive.com
+         		api.minecraftservices.com
 
-Para abrir el enlace del logo se necesita un navegador instalado y configurado como predeterminado en Windows.
+Para abrir el enlace del logo, el botón de información o la página de inicio de sesión se necesita un navegador instalado y configurado como predeterminado en Windows.
 
 OTROS DETALLES
 --------------
-■	No necesita permisos de administrador (escribe solo en su carpeta de usuario).
+■	No necesita permisos de administrador (escribe solo en su carpeta de usuario y, si instala Java local, configura variables/asociaciones a nivel de usuario).
 
-■	Pantalla: la ventana mide 800 x 450. Cualquier resolución desde 1024 x 768 sirve. Con el escalado de Windows alto (150 % o más), la ventana se verá proporcionalmente más grande.
+■	Pantalla: la ventana principal mide 960 x 540. Cualquier resolución desde 1024 x 768 sirve. Con el escalado de Windows alto (150 % o más), la ventana se verá proporcionalmente más grande.
 
-■	Modo de juego: sin cuenta Microsoft (el nombre es libre). Los servidores con verificación de cuenta oficial no aceptan este modo.
+■	Actualizaciones y logs: al abrir, el launcher revisa nuevas releases en GitHub (con opción de autoactualizar el .exe o abrir la descarga). Los logs se guardan en %APPDATA%\.minecraft\Pipolauncher\logs (latest.log, logs rotados e instalador.log) ocultando tokens.
+
+■	Soporte de mods: resuelve cadenas de herencia (inheritsFrom) para versiones como Forge, Fabric, NeoForge u OptiFine y crea/repara launcher_profiles.json cuando es necesario.
 
 ■	Si el antivirus marca el .exe, suele ser un falso positivo común en programas empaquetados; hay que agregarlo como excepción.
 
