@@ -15,6 +15,7 @@ import traceback
 import shutil
 import urllib.request
 import urllib.error
+import ssl
 import urllib.parse
 import io
 import base64
@@ -85,7 +86,7 @@ HOSTS_MODS = ("cdn.modrinth.com",)   # los mods de un modpack solo se descargan 
 # Actualizaciones del propio launcher (GitHub Releases).
 # IMPORTANTE: subí VERSION en cada release, antes de compilar el .exe, y que coincida con el tag de la release
 # (ej. VERSION = "1.1.0"  ->  tag "v1.1.0"). Si no coinciden, el launcher se ofrecería actualizar a sí mismo en bucle.
-VERSION = "1.1.6"
+VERSION = "1.1.7"
 GITHUB_REPO = "Mendez-afk/PipoLauncher"
 ASSET_EXE = "PipoLauncher.exe"   # nombre del .exe que se sube como archivo de la release
 # Se lee la LISTA de releases (no /releases/latest, que ignora las pre-releases) y se toma la de versión más alta
@@ -874,6 +875,33 @@ def validar_manifiesto(m):
     return {"v": 1, "nombre": str(m.get("nombre") or "Modpack")[:80], "version": version, "loader": loader,
             "mods": mods, "omitidos": omitidos}
 
+def _error_certificado(e):
+    return isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) or isinstance(e, ssl.SSLCertVerificationError)
+
+def abrir_seguro(req, timeout, sin_verificar_ok=False):
+    """urlopen que tolera PCs de Windows a las que les falta un certificado raíz (error CERTIFICATE_VERIFY_FAILED, que
+    pasa con algunos sitios como cdn.modrinth.com). Orden: 1) certificados de Windows; 2) los de certifi (si está
+    incluido en el .exe); 3) solo si 'sin_verificar_ok' (descargas de mods, cuyo contenido se verifica por SHA1 contra
+    la lista del modpack y cuyo sitio está en la lista permitida), sin verificar el certificado."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not _error_certificado(e):
+            raise
+        primero = e
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not _error_certificado(e):
+            raise
+    except ImportError:
+        pass
+    if sin_verificar_ok:
+        return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+    raise primero
+
 _cache_sha1 = {}   # (ruta, tamaño, fecha) -> sha1: los mods casi nunca cambian y hashear cientos de MB cuesta
 
 def sha1_archivo(ruta):
@@ -908,7 +936,7 @@ def api_modpack(metodo, ruta, datos=None, clave=None, timeout=25):
         cab["X-Clave"] = clave
     req = urllib.request.Request(URL_MODPACK_API.rstrip("/") + ruta, data=cuerpo, headers=cab, method=metodo)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with abrir_seguro(req, timeout) as r:
             return json.loads(r.read(2_000_000).decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:
@@ -930,7 +958,7 @@ def modrinth_por_hashes(hashes, timeout=30):
             "User-Agent": f"PipoLauncher/{VERSION} ({URL_INFO})", "Content-Type": "application/json",
             "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with abrir_seguro(req, timeout) as r:
                 data = json.loads(r.read(20_000_000).decode("utf-8"))
         except (urllib.error.URLError, OSError, ValueError):
             raise ErrorModpack("No se pudo consultar Modrinth para identificar los mods. Revisá tu conexión.")
@@ -2010,6 +2038,7 @@ class Instalador:
         self._exitos = 0
         self._bytes = 0
         self._fallidos = []
+        self._motivos = {}   # destino -> por qué falló la descarga (para mostrárselo al jugador)
         self._log_limpio = False
 
     # ----- estado para la interfaz -----
@@ -2064,7 +2093,7 @@ class Instalador:
                 return m
             raise
 
-    def _descargar(self, url, destino, sha1=None, size=0, contar=False, algo="sha1"):
+    def _descargar(self, url, destino, sha1=None, size=0, contar=False, algo="sha1", ua="PipoLauncher/1.0"):
         """Descarga a un .part, verifica el hash (SHA1 por defecto) y recién ahí lo mueve a su lugar definitivo."""
         os.makedirs(os.path.dirname(destino), exist_ok=True)
         tmp = destino + ".part"
@@ -2073,8 +2102,8 @@ class Instalador:
             local = 0
             try:
                 h = hashlib.new(algo)
-                req = urllib.request.Request(url, headers={"User-Agent": "PipoLauncher/1.0"})
-                with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+                req = urllib.request.Request(url, headers={"User-Agent": ua})
+                with abrir_seguro(req, 30, sin_verificar_ok=bool(sha1) and url_mod_valida(url)) as r, open(tmp, "wb") as f:
                     while True:
                         if self._cancelar.is_set():
                             raise Cancelado()
@@ -2101,6 +2130,7 @@ class Instalador:
                     with self._lock:
                         self._bytes -= local
                 time.sleep(1)
+        self._motivos[destino] = str(ultimo_error)[:120]
         raise OSError(f"{url}: {ultimo_error}")
 
     @staticmethod
@@ -2113,7 +2143,8 @@ class Instalador:
     def _bajar(self, tarea):
         url, destino, sha1, size = tarea
         try:
-            self._descargar(url, destino, sha1, size, contar=True)
+            ua = f"PipoLauncher/{VERSION} ({URL_INFO})" if url_mod_valida(url) else "PipoLauncher/1.0"
+            self._descargar(url, destino, sha1, size, contar=True, ua=ua)
             with self._lock:
                 self._hechos += 1
                 self._exitos += 1
@@ -2540,8 +2571,10 @@ class Instalador:
             self._fallidos = []
         if tareas:
             self._descargar_grupo("Descargando mods del modpack", tareas)
-        fallidos = {os.path.basename(d)[:-len(".disabled")] if d.endswith(".disabled") else os.path.basename(d)
-                    for d in self._fallidos}
+        def nombre_de(d):
+            return os.path.basename(d)[:-len(".disabled")] if d.endswith(".disabled") else os.path.basename(d)
+        fallidos = {nombre_de(d) for d in self._fallidos}
+        motivos = {nombre_de(d): m for d, m in self._motivos.items() if nombre_de(d) in fallidos}
         borrados = []
         for n in plan["borrar"]:
             self._fase("Quitando mods que ya no están en el modpack", n)
@@ -2564,7 +2597,7 @@ class Instalador:
             if n not in borrados and n in lock:
                 nuevo_lock[n] = lock[n]
         return {"estado": "actualizado", "rev": rev, "manifiesto": manifiesto, "descargados": len(tareas) - len(fallidos),
-                "borrados": borrados, "errores": sorted(fallidos), "archivos": nuevo_lock, "iguales": plan["iguales"],
+                "borrados": borrados, "errores": sorted(fallidos), "motivos": motivos, "archivos": nuevo_lock, "iguales": plan["iguales"],
                 "inactivo_dias": inactivo}
 
     # ----- proceso completo -----
@@ -3553,14 +3586,16 @@ def main():
     def msg_error(e):
         return str(e) if isinstance(e, ErrorModpack) else f"Ocurrió un error:\n{e}"
 
-    def alerta_mods(nombres, creador=False):
-        """Ventana aparte con los mods que no se pudieron encontrar. Espera a que se cierre."""
-        top = ventana_modal("Atención", 500, 420)
+    def alerta_mods(nombres, creador=False, fallos=()):
+        """Ventana aparte con los mods que no se pudieron encontrar (nombres) y los que se encontraron pero no se
+        pudieron descargar (fallos, con el motivo). Espera a que se cierre."""
+        top = ventana_modal("Atención", 500, 460)
         fondo = "#142016"
         tk.Label(top, text="Atención", font=("Segoe UI", 16, "bold"), bg=fondo, fg=C_AMBAR,
                  anchor="w").pack(fill="x", padx=24, pady=(18, 0))
-        tk.Label(top, text="Estos mods no fueron posibles de encontrar:", font=("Segoe UI", 10), bg=fondo,
-                 fg="white", anchor="w").pack(fill="x", padx=24, pady=(4, 8))
+        tk.Label(top, text=("Estos mods no fueron posibles de encontrar:" if nombres else
+                            "Estos mods se encontraron, pero no se pudieron descargar:"), font=("Segoe UI", 10),
+                 bg=fondo, fg="white", anchor="w").pack(fill="x", padx=24, pady=(4, 8))
         marco = tk.Frame(top, bg=C_BORDE)
         marco.pack(fill="both", expand=True, padx=24)
         cuadro = tk.Text(marco, font=("Segoe UI", 10), bg=C_CAMPO, fg="white", relief="flat", bd=0, wrap="word",
@@ -3569,11 +3604,16 @@ def main():
         cuadro.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y", padx=(0, 1), pady=1)
         cuadro.pack(side="left", fill="both", expand=True, padx=1, pady=1)
-        cuadro.insert("1.0", "\n".join("•  " + n for n in nombres))
+        texto_l = "\n".join("•  " + n for n in nombres)
+        if fallos:
+            texto_l += ("\n\n" if nombres else "") + ("Se encontraron, pero no se pudieron descargar:\n" if nombres else "") \
+                + "\n".join("•  " + n for n in fallos)
+        cuadro.insert("1.0", texto_l)
         cuadro.configure(state="disabled")
         pie = ("No se incluyen en el modpack: quienes se conecten no los van a recibir. Para compartirlos hay que "
                "pasárselos por otro medio." if creador else
-               "Contactá con el creador del modpack, enviale esto como captura para que pueda ayudarte.")
+               "Contactá con el creador del modpack, enviale esto como captura para que pueda ayudarte."
+               + (" Los que no se pudieron descargar se reintentan solos la próxima vez que juegues." if fallos else ""))
         tk.Label(top, text=pie, font=("Segoe UI", 8), bg=fondo, fg="#7d8f7d", anchor="w", justify="left",
                  wraplength=450).pack(fill="x", padx=24, pady=(8, 0))
         boton(top, "Entendido", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), top.destroy,
@@ -3708,9 +3748,9 @@ def main():
             cambios.update(version=m["version"], loader=m["loader"])
         actualizar_perfil(pid, **cambios)
         refrescar_lista(seleccion=pid)
-        pendientes = avisar + [f"{n}  (no se pudo descargar)" for n in r["errores"]]
-        if pendientes:
-            alerta_mods(pendientes)
+        fallos = [f"{n}  —  {r.get('motivos', {}).get(n) or 'error de descarga'}" for n in r["errores"]]
+        if avisar or fallos:
+            alerta_mods(avisar, fallos=fallos)
         if cambio_version:
             messagebox.showinfo("Modpack", f"El modpack «{m['nombre']}» usa Minecraft {m['version']}"
                                 + (f" con {m['loader']['tipo'].capitalize()}" if m["loader"] else "")
