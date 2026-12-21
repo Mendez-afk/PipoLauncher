@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import subprocess
 import re
 import os
@@ -56,6 +56,7 @@ ruta_manifiesto = os.path.join(carpeta_pipolauncher, "version_manifest.json")  #
 ruta_profiles = os.path.join(carpeta_minecraft, "launcher_profiles.json")      # lo exigen Forge, Fabric, NeoForge...
 carpeta_java_local = os.path.join(carpeta_pipolauncher, "java")                # Java para la PC (instaladores de mods)
 carpeta_perfiles = os.path.join(carpeta_pipolauncher, "profiles")              # un perfil (carpeta de juego) por versión
+ruta_loaders = os.path.join(carpeta_pipolauncher, "loaders_cache.json")        # copia local de las versiones de Forge/Fabric
 
 # Memoria que se deja libre para Windows: lo mayor entre RESERVA_MIN_GB y RESERVA_PORC del total.
 # Ej: 8 GB -> máx 6 | 16 GB -> máx 12 | 32 GB -> máx 24 | 4 GB -> máx 2
@@ -72,11 +73,19 @@ URL_MANIFIESTO = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.jso
 URL_JAVA = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json"
 URL_ASSETS = "https://resources.download.minecraft.net/"
 URL_ADOPTIUM = "https://api.adoptium.net/v3"   # Eclipse Temurin: Java para instalar en la PC si no hay ninguno
+# Cargadores de mods (se listan al activar «Mods» en el diálogo de perfil)
+URL_FORGE_MAVEN = "https://maven.minecraftforge.net/net/minecraftforge/forge"   # maven-metadata.xml + instaladores
+URL_FABRIC_META = "https://meta.fabricmc.net/v2"
+# Servidor de modpacks (Cloudflare Worker): pegá acá la dirección que te da Cloudflare, sin la barra final.
+# Vacío = los modpacks por código quedan desactivados.
+URL_MODPACK_API = "https://pipo-modpacks.thmc41.workers.dev"
+URL_MODRINTH = "https://api.modrinth.com/v2"
+HOSTS_MODS = ("cdn.modrinth.com",)   # los mods de un modpack solo se descargan desde acá
 
 # Actualizaciones del propio launcher (GitHub Releases).
 # IMPORTANTE: subí VERSION en cada release, antes de compilar el .exe, y que coincida con el tag de la release
 # (ej. VERSION = "1.1.0"  ->  tag "v1.1.0"). Si no coinciden, el launcher se ofrecería actualizar a sí mismo en bucle.
-VERSION = "0.1.1.5"
+VERSION = "1.1.6"
 GITHUB_REPO = "Mendez-afk/PipoLauncher"
 ASSET_EXE = "PipoLauncher.exe"   # nombre del .exe que se sube como archivo de la release
 # Se lee la LISTA de releases (no /releases/latest, que ignora las pre-releases) y se toma la de versión más alta
@@ -527,6 +536,8 @@ def leer_perfil(pid):
     d["id"] = pid
     d["nombre"] = str(d.get("nombre") or d["version"]).strip() or d["version"]
     d["args"] = str(d.get("args") or "")
+    # Cargador de mods que todavía hay que instalar (Forge/Fabric elegidos de la lista en línea); None si es vanilla
+    d["loader"] = d["loader"] if isinstance(d.get("loader"), dict) else None
     return d
 
 def listar_perfiles():
@@ -542,14 +553,15 @@ def listar_perfiles():
 def guardar_perfil(datos):
     guardar_json_atomico(os.path.join(ruta_perfil(datos["id"]), "profile.json"), datos)
 
-def crear_perfil(nombre, version, args=""):
-    """Crea la carpeta y el profile.json de un perfil nuevo y lo devuelve."""
+def crear_perfil(nombre, version, args="", loader=None):
+    """Crea la carpeta y el profile.json de un perfil nuevo y lo devuelve. 'loader' = {'tipo','mc','version'} si la
+    versión es de un cargador de mods que aún no está instalado (se instala al darle a «Descargar y jugar»)."""
     nombre = " ".join(str(nombre).split())
     if not nombre or not version:
         raise ValueError("Falta el nombre o la versión.")
     pid = f"{nombre_carpeta_perfil(nombre)[:40]}-{os.urandom(3).hex()}"
     os.makedirs(os.path.join(ruta_perfil(pid), "game"), exist_ok=True)
-    datos = {"schema": PERFIL_SCHEMA, "nombre": nombre, "version": version, "args": args.strip(),
+    datos = {"schema": PERFIL_SCHEMA, "nombre": nombre, "version": version, "args": args.strip(), "loader": loader,
              "creado": ahora_iso(), "ultimo_uso": None, "veces_jugado": 0, "importado": [], "omitidos": [],
              "mundos": None, "preparado": False}
     guardar_json_atomico(os.path.join(ruta_perfil(pid), "profile.json"), datos)
@@ -664,33 +676,512 @@ def parsear_args(texto):
     return jvm, juego, None
 
 # ---------------------------------------------------------------------------
+# MODS DEL PERFIL (lista, activar/desactivar, agregar, eliminar)
+# Un mod desactivado se renombra a '.jar.disabled': Fabric y Forge solo cargan los '.jar', así que el archivo queda
+# en la carpeta pero el juego lo ignora. Los datos (nombre, versión) se leen del propio .jar.
+# ---------------------------------------------------------------------------
+_RE_JAR = re.compile(r"\.jar(\.disabled)?$", re.I)
+
+def carpeta_mods(perfil):
+    """Carpeta de mods del perfil (la de .minecraft si su versión es anterior a 1.6, igual que al lanzar)."""
+    base = carpeta_minecraft if es_version_legacy(perfil["version"]) else os.path.join(ruta_perfil(perfil["id"]), "game")
+    return os.path.join(base, "mods")
+
+def fmt_tam(n):
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
+
+def _leer_zip(z, nombre):
+    try:
+        with z.open(nombre) as f:
+            return f.read(1_000_000).decode("utf-8", "replace").lstrip("\ufeff")
+    except Exception:
+        return None
+
+def _mod_de_toml(texto):
+    """(nombre, versión, id) del primer mod de un mods.toml (Forge/NeoForge)."""
+    try:
+        import tomllib
+        m = (tomllib.loads(texto).get("mods") or [{}])[0]
+        return str(m.get("displayName") or ""), str(m.get("version") or ""), str(m.get("modId") or "")
+    except Exception:
+        pass
+
+    def campo(k):
+        r = re.search(r'^\s*' + k + r'\s*=\s*["\']([^"\']*)["\']', texto, re.M)
+        return r.group(1) if r else ""
+    return campo("displayName"), campo("version"), campo("modId")
+
+def info_mod(ruta):
+    """{'nombre', 'version', 'id'} leídos del .jar (Fabric, Quilt, Forge/NeoForge, Forge viejo). Si no se puede
+    leer, el nombre del archivo."""
+    base = _RE_JAR.sub("", os.path.basename(ruta))
+    res = {"nombre": base, "version": "", "id": ""}
+    try:
+        with zipfile.ZipFile(ruta) as z:
+            nombre = version = ident = ""
+            t = _leer_zip(z, "fabric.mod.json")
+            if t:
+                d = json.loads(t)
+                nombre, version, ident = d.get("name"), d.get("version"), d.get("id")
+            elif _leer_zip(z, "quilt.mod.json"):
+                q = json.loads(_leer_zip(z, "quilt.mod.json")).get("quilt_loader") or {}
+                nombre, version, ident = (q.get("metadata") or {}).get("name"), q.get("version"), q.get("id")
+            else:
+                t = _leer_zip(z, "META-INF/neoforge.mods.toml") or _leer_zip(z, "META-INF/mods.toml")
+                if t:
+                    nombre, version, ident = _mod_de_toml(t)
+                else:
+                    t = _leer_zip(z, "mcmod.info")
+                    if t:
+                        d = json.loads(t)
+                        if isinstance(d, dict):
+                            d = d.get("modList") or []
+                        m = d[0] if d and isinstance(d[0], dict) else {}
+                        nombre, version, ident = m.get("name"), m.get("version"), m.get("modid")
+            version = str(version or "")
+            if version.startswith("${"):  # versión sin resolver: se usa la del MANIFEST.MF
+                r = re.search(r"^Implementation-Version:\s*(\S+)", _leer_zip(z, "META-INF/MANIFEST.MF") or "", re.M)
+                version = r.group(1) if r else ""
+            res.update(nombre=str(nombre or ident or base).strip() or base, version=version.strip(), id=str(ident or ""))
+    except Exception:
+        pass
+    return res
+
+def listar_mods(carpeta, cache=None):
+    """Mods de la carpeta: [{'archivo','ruta','activo','tam','nombre','version','id'}] ordenados por nombre.
+    'cache' (dict) evita volver a abrir los .jar que no cambiaron."""
+    cache = {} if cache is None else cache
+    try:
+        nombres = os.listdir(carpeta)
+    except OSError:
+        return []
+    res = []
+    for n in nombres:
+        if not _RE_JAR.search(n):
+            continue
+        ruta = os.path.join(carpeta, n)
+        try:
+            st = os.stat(ruta)
+        except OSError:
+            continue
+        if not os.path.isfile(ruta):
+            continue
+        clave = (_RE_JAR.sub("", n), st.st_size, st.st_mtime)   # activar/desactivar no obliga a releer el .jar
+        info = cache.get(clave)
+        if info is None:
+            info = cache[clave] = info_mod(ruta)
+        res.append({"archivo": n, "ruta": ruta, "activo": not n.lower().endswith(".disabled"), "tam": st.st_size, **info})
+    res.sort(key=lambda m: (m["nombre"].lower(), m["archivo"].lower()))
+    return res
+
+def alternar_mod(ruta):
+    """Activa o desactiva un mod renombrándolo (x.jar <-> x.jar.disabled). Devuelve la ruta nueva."""
+    nueva = ruta[:-len(".disabled")] if ruta.lower().endswith(".disabled") else ruta + ".disabled"
+    if os.path.exists(nueva):
+        raise OSError(f"ya existe {os.path.basename(nueva)}")
+    os.rename(ruta, nueva)
+    return nueva
+
+def eliminar_mod(ruta):
+    if not _RE_JAR.search(ruta):
+        raise ValueError("No es un mod.")
+    os.remove(ruta)
+
+def agregar_mods(carpeta, rutas):
+    """Copia .jar a la carpeta de mods sin pisar nada. Devuelve (copiados, [(nombre, motivo), ...])."""
+    os.makedirs(carpeta, exist_ok=True)
+    copiados, omitidos = [], []
+    for r in rutas:
+        n = os.path.basename(r)
+        destino = os.path.join(carpeta, n)
+        if not n.lower().endswith(".jar"):
+            omitidos.append((n, "no es un archivo .jar"))
+        elif os.path.exists(destino) or os.path.exists(destino + ".disabled"):
+            omitidos.append((n, "ya existe en la carpeta"))
+        elif copiar_seguro(r, destino):
+            copiados.append(n)
+        else:
+            omitidos.append((n, "no se pudo copiar"))
+    return copiados, omitidos
+
+# ---------------------------------------------------------------------------
+# MODPACKS: la lista de mods de un modpack vive en el servidor de modpacks (Cloudflare Worker, ver URL_MODPACK_API)
+# bajo un código; los archivos se descargan de Modrinth y siempre se verifican por SHA1.
+#
+# Perfil con modpack (profile.json -> "modpack"):
+#   creador: {"rol":"creador", "codigo", "clave" (cifrada), "nombre", "rev", "publicado": {"mods": {archivo: sha1}, "version"}}
+#   usuario: {"rol":"usuario", "codigo", "nombre", "rev", "archivos": {archivo: {"sha1","size"}}}
+#            'archivos' es lo que el modpack puso en la carpeta de mods: es lo ÚNICO que el modpack puede borrar.
+# ---------------------------------------------------------------------------
+class ErrorModpack(Exception):
+    """Problema con el servidor de modpacks o con Modrinth; el mensaje se le muestra al usuario. 'http' = código."""
+    def __init__(self, mensaje, http=None, servidor=False):
+        super().__init__(mensaje)
+        self.http = http
+        self.servidor = servidor   # True si el mensaje lo escribió nuestro servidor de modpacks (y no otro sitio)
+
+_RE_ARCHIVO_MOD = re.compile(r"^[A-Za-z0-9_.+\-() \[\]]{1,150}\.jar$")
+_RE_SHA1 = re.compile(r"^[0-9a-f]{40}$")
+_RE_CODIGO = re.compile(r"^PIPO-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+_RE_ID_SEGURO = re.compile(r"^[A-Za-z0-9_.+\-]{1,120}$")   # versiones y cargadores: se usan como nombre de carpeta
+
+def normalizar_codigo(texto):
+    """'pipo-abcd-2345' / 'ABCD2345' / ' PIPO ABCD 2345 ' -> 'PIPO-ABCD-2345'; '' si no es un código válido."""
+    t = re.sub(r"[\s\-]+", "", str(texto or "")).upper()
+    if t.startswith("PIPO"):
+        t = t[4:]
+    t = f"PIPO-{t[:4]}-{t[4:]}"
+    return t if _RE_CODIGO.match(t) else ""
+
+def archivo_mod_valido(nombre):
+    return isinstance(nombre, str) and bool(_RE_ARCHIVO_MOD.match(nombre)) and ".." not in nombre
+
+def url_mod_valida(url):
+    try:
+        p = urllib.parse.urlparse(str(url))
+        return p.scheme == "https" and (p.hostname or "").lower() in HOSTS_MODS
+    except ValueError:
+        return False
+
+def validar_manifiesto(m):
+    """Revisa un manifiesto que llegó de internet (no se confía en el servidor ni en el creador) y devuelve una copia
+    limpia. Lanza ErrorModpack si algo no es válido: nombres de archivo fuera de la carpeta de mods, descargas desde
+    sitios que no sean Modrinth, hashes mal formados..."""
+    feo = ErrorModpack("El modpack tiene datos que este launcher no acepta (¿hay una versión nueva de PipoLauncher?).")
+    if not isinstance(m, dict) or m.get("v") != 1 or not isinstance(m.get("mods"), list) or len(m["mods"]) > 600:
+        raise feo
+    version = m.get("version")
+    if not isinstance(version, str) or not _RE_ID_SEGURO.match(version):
+        raise feo
+    loader = m.get("loader")
+    if loader is not None:
+        if (not isinstance(loader, dict) or loader.get("tipo") not in ("forge", "fabric")
+                or not all(isinstance(loader.get(k), str) and _RE_ID_SEGURO.match(loader[k]) for k in ("mc", "version"))):
+            raise feo
+        loader = {k: loader[k] for k in ("tipo", "mc", "version")}
+    vistos, mods = set(), []
+    for x in m["mods"]:
+        if not isinstance(x, dict):
+            raise feo
+        arch, sha1, url, size = x.get("archivo"), str(x.get("sha1", "")).lower(), x.get("url"), x.get("size")
+        if (not archivo_mod_valido(arch) or arch.lower() in vistos or not _RE_SHA1.match(sha1)
+                or not url_mod_valida(url) or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+            raise feo
+        vistos.add(arch.lower())
+        mods.append({"archivo": arch, "sha1": sha1, "url": url, "size": size,
+                     "nombre": str(x.get("nombre") or arch)[:80]})
+    omitidos = [str(s)[:150] for s in (m.get("omitidos") or []) if isinstance(s, str)][:600]
+    return {"v": 1, "nombre": str(m.get("nombre") or "Modpack")[:80], "version": version, "loader": loader,
+            "mods": mods, "omitidos": omitidos}
+
+_cache_sha1 = {}   # (ruta, tamaño, fecha) -> sha1: los mods casi nunca cambian y hashear cientos de MB cuesta
+
+def sha1_archivo(ruta):
+    try:
+        st = os.stat(ruta)
+    except OSError:
+        return None
+    clave = (ruta, st.st_size, st.st_mtime_ns)
+    h = _cache_sha1.get(clave)
+    if h is None:
+        h = hashlib.sha1()
+        try:
+            with open(ruta, "rb") as f:
+                for bloque in iter(lambda: f.read(1 << 20), b""):
+                    h.update(bloque)
+        except OSError:
+            return None
+        h = _cache_sha1[clave] = h.hexdigest()
+    return h
+
+def api_modpack(metodo, ruta, datos=None, clave=None, timeout=25):
+    """Llama al servidor de modpacks. Devuelve el JSON de la respuesta o lanza ErrorModpack."""
+    if not URL_MODPACK_API:
+        raise ErrorModpack("Todavía no está configurada la dirección del servidor de modpacks "
+                           "(URL_MODPACK_API al principio de PipoLauncher.py).")
+    cab = {"User-Agent": f"PipoLauncher/{VERSION}", "Accept": "application/json"}
+    cuerpo = None
+    if datos is not None:
+        cuerpo = json.dumps(datos).encode("utf-8")
+        cab["Content-Type"] = "application/json"
+    if clave:
+        cab["X-Clave"] = clave
+    req = urllib.request.Request(URL_MODPACK_API.rstrip("/") + ruta, data=cuerpo, headers=cab, method=metodo)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read(2_000_000).decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read(20000).decode("utf-8")).get("error")
+        except Exception:
+            msg = None
+        raise ErrorModpack(msg or f"El servidor de modpacks respondió con un error ({e.code}).", http=e.code,
+                           servidor=bool(msg))
+    except (urllib.error.URLError, OSError, ValueError):
+        raise ErrorModpack("No se pudo conectar con el servidor de modpacks. Revisá tu conexión a internet.")
+
+def modrinth_por_hashes(hashes, timeout=30):
+    """{sha1: {'url','archivo'}} de los archivos que Modrinth reconoce por su hash (los demás no aparecen)."""
+    res = {}
+    hashes = sorted(set(hashes))
+    for i in range(0, len(hashes), 200):
+        cuerpo = json.dumps({"hashes": hashes[i:i + 200], "algorithm": "sha1"}).encode("utf-8")
+        req = urllib.request.Request(URL_MODRINTH + "/version_files", data=cuerpo, method="POST", headers={
+            "User-Agent": f"PipoLauncher/{VERSION} ({URL_INFO})", "Content-Type": "application/json",
+            "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read(20_000_000).decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ErrorModpack("No se pudo consultar Modrinth para identificar los mods. Revisá tu conexión.")
+        for h, ver in (data or {}).items():
+            for f in (ver or {}).get("files", []):
+                if str((f.get("hashes") or {}).get("sha1", "")).lower() == str(h).lower() and f.get("url"):
+                    res[str(h).lower()] = {"url": f["url"], "archivo": str(f.get("filename") or "")}
+                    break
+    return res
+
+def loader_de_perfil(perfil):
+    """{'tipo','mc','version'} del cargador de mods del perfil, o None si es vanilla o no se reconoce."""
+    l = perfil.get("loader")
+    if isinstance(l, dict) and l.get("tipo") in ("forge", "fabric") and l.get("mc") and l.get("version"):
+        return {k: str(l[k]) for k in ("tipo", "mc", "version")}
+    vid = perfil["version"]
+    m = re.match(r"^fabric-loader-(\d+(?:\.\d+)*)-(.+)$", vid)
+    if m:
+        return {"tipo": "fabric", "mc": m.group(2), "version": m.group(1)}
+    m = re.match(r"^(.+?)-forge-(\d+(?:\.\d+)+)$", vid)
+    if m:
+        return {"tipo": "forge", "mc": m.group(1), "version": f"{m.group(1)}-{m.group(2)}"}
+    return None
+
+def armar_manifiesto(perfil, mods, nombre, cancelado=None, progreso=None):
+    """Manifiesto del modpack con los mods ACTIVOS de la lista (listar_mods). Cada mod se identifica por su hash en
+    Modrinth; los que Modrinth no conoce no se incluyen y quedan en 'omitidos'.
+    Devuelve (manifiesto, 'publicado' = {'mods': {archivo: sha1}, 'version', 'omitidos': [archivos no incluidos]})."""
+    activos = [m for m in mods if m["activo"]]
+    hashes = {}
+    for m in activos:
+        if cancelado and cancelado():
+            raise Cancelado()
+        hashes[m["archivo"]] = sha1_archivo(m["ruta"])
+        if progreso:
+            progreso(m)
+    remotos = modrinth_por_hashes([h for h in hashes.values() if h])
+    lista, omitidos, publicado, sin_archivo = [], [], {}, []
+    for m in activos:
+        h = hashes.get(m["archivo"])
+        r = remotos.get(h) if h else None
+        etiqueta = m["archivo"] if m["nombre"] in (m["archivo"], _RE_JAR.sub("", m["archivo"])) \
+            else f"{m['nombre']}  ({m['archivo']})"
+        archivo = m["archivo"] if archivo_mod_valido(m["archivo"]) else (r or {}).get("archivo")
+        if not r or not url_mod_valida(r["url"]) or not archivo_mod_valido(archivo):
+            omitidos.append(etiqueta)
+            sin_archivo.append(m["archivo"])
+            continue
+        lista.append({"archivo": archivo, "sha1": h, "url": r["url"], "size": m["tam"], "nombre": m["nombre"][:80]})
+        publicado[archivo] = h
+    manifiesto = {"v": 1, "nombre": str(nombre)[:80], "version": perfil["version"],
+                  "loader": loader_de_perfil(perfil), "mods": lista, "omitidos": omitidos}
+    return manifiesto, {"mods": publicado, "version": perfil["version"], "omitidos": sin_archivo}
+
+def cambios_sin_publicar(publicado, mods, version):
+    """Compara lo publicado ({'mods': {archivo: sha1}, 'version'}) con los mods activos de la carpeta.
+    Devuelve {'agregados', 'quitados', 'cambiados', 'version'} (listas de nombres de archivo); todo vacío = sin cambios."""
+    antes = dict((publicado or {}).get("mods") or {})
+    ahora = {m["archivo"]: sha1_archivo(m["ruta"]) for m in mods if m["activo"]}
+    return {"agregados": sorted(a for a in ahora if a not in antes and a not in _omitidos_de(publicado)),
+            "quitados": sorted(a for a in antes if a not in ahora),
+            "cambiados": sorted(a for a in ahora if a in antes and ahora[a] != antes[a]),
+            "version": version != (publicado or {}).get("version")}
+
+def _omitidos_de(publicado):
+    return set((publicado or {}).get("omitidos") or ())
+
+def hay_cambios(c):
+    return bool(c["agregados"] or c["quitados"] or c["cambiados"] or c["version"])
+
+def _variantes(carpeta, nombre):
+    ruta = os.path.join(carpeta, nombre)
+    return ruta, ruta + ".disabled"
+
+def lock_integro(carpeta, lock):
+    """True si todos los archivos que puso el modpack siguen en la carpeta (activos o desactivados) con su tamaño."""
+    for nombre, d in lock.items():
+        if not archivo_mod_valido(nombre):
+            continue
+        for ruta in _variantes(carpeta, nombre):
+            try:
+                if os.path.getsize(ruta) == d.get("size"):
+                    break
+            except OSError:
+                pass
+        else:
+            return False
+    return True
+
+def plan_modpack(manifiesto, carpeta, lock, verificar_hash=True):
+    """Qué hay que hacer para que la carpeta de mods quede como el modpack.
+    {'bajar': [(mod, destino)], 'borrar': [nombres], 'iguales': n}. Solo se borra lo que está en 'lock' (lo que el
+    modpack puso antes) y ya no figura en el manifiesto: los mods propios del jugador no se tocan.
+    Un mod que el jugador desactivó (.disabled) se conserva desactivado."""
+    en_pack = {m["archivo"]: m for m in manifiesto["mods"]}
+    bajar, iguales = [], 0
+    for nombre, m in en_pack.items():
+        activo, apagado = _variantes(carpeta, nombre)
+        existente = activo if os.path.isfile(activo) else apagado if os.path.isfile(apagado) else None
+        if existente:
+            try:
+                bien = os.path.getsize(existente) == m["size"] and (not verificar_hash or sha1_archivo(existente) == m["sha1"])
+            except OSError:
+                bien = False
+            if bien:
+                iguales += 1
+                continue
+        bajar.append((m, apagado if existente == apagado else activo))
+    borrar = sorted(n for n in lock if n not in en_pack and archivo_mod_valido(n))
+    return {"bajar": bajar, "borrar": borrar, "iguales": iguales}
+
+# ---------------------------------------------------------------------------
 # VERSIONES PARA ELEGIR AL CREAR UN PERFIL (con filtros como el launcher original)
 # ---------------------------------------------------------------------------
 TIPOS_FILTRO = (("release", "Releases"), ("snapshot", "Snapshots"), ("old_beta", "Betas"),
-                ("old_alpha", "Alphas"), ("mods", "Mods / Forge / Fabric"))
+                ("old_alpha", "Alphas"), ("mods", "Mods"))
+# Segunda fila de filtros: aparece al activar «Mods». Cada cargador se prende/apaga como los demás botones.
+# De cada uno se lista, por versión de Minecraft, UNA sola versión de internet (la más nueva) más las que ya
+# estén instaladas en .minecraft\versions. Forge y Fabric se instalan solos.
+LOADERS_FILTRO = (("forge", "Forge"), ("fabric", "Fabric"))
+ORDEN_LOADERS = tuple(k for k, _n in LOADERS_FILTRO)
 
-def versiones_para_perfil(manifiesto, tipos):
-    """Ids de versión de la más nueva a la más vieja, solo de los tipos marcados. 'mods' incluye las versiones
-    locales que Mojang no conoce (Forge, Fabric, OptiFine...), debajo de su versión base. Sin manifiesto
-    (sin internet la primera vez) se ven todas las versiones instaladas."""
+def tipo_loader(vid):
+    """'optifine' | 'forge' | 'fabric' | 'otros' (NeoForge, Quilt) según el nombre de la versión; None si el
+    nombre no parece de un cargador de mods."""
+    n = str(vid).lower()
+    if "optifine" in n:
+        return "optifine"
+    if "neoforge" in n or "quilt" in n:
+        return "otros"
+    if "forge" in n:
+        return "forge"
+    if "fabric" in n:
+        return "fabric"
+    return None
+
+def _entrada(vid, loader=None, instalada=True):
+    """Una fila de la lista de versiones del diálogo de perfil."""
+    return {"id": vid, "loader": loader, "instalada": instalada}
+
+# ----- versiones de Forge y Fabric disponibles en internet (con copia en disco para verlas sin conexión) -----
+_RE_FORGE = re.compile(r"^([^-]+)-(\d+(?:\.\d+)+)(?:-[^-]+)?$")   # '1.20.1-47.4.10' | '1.7.10-10.13.4.1614-1.7.10'
+
+def _clave_build(texto):
+    return tuple(int(n) for n in re.findall(r"\d+", texto.split("-", 1)[-1]))
+
+def leer_loaders_cache():
+    d = leer_json_dict(ruta_loaders)
+    return d if d and isinstance(d.get("forge", {}), dict) and isinstance(d.get("fabric", {}), dict) else {}
+
+def guardar_loaders_cache(d):
+    try:
+        os.makedirs(carpeta_pipolauncher, exist_ok=True)
+        guardar_json_atomico(ruta_loaders, d)
+    except OSError:
+        pass
+
+def _pedir(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": f"PipoLauncher/{VERSION}", "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def parsear_forge_xml(xml_bytes):
+    """maven-metadata.xml de Forge -> {versión de Minecraft: ['1.20.1-47.4.10', ...]} con lo más nuevo primero.
+    Solo builds con forma de versión real (se descartan los '_mapped_snapshot' y similares)."""
+    import xml.etree.ElementTree as ET
+    por_mc = {}
+    for el in ET.fromstring(xml_bytes).iter("version"):
+        full = (el.text or "").strip()
+        m = _RE_FORGE.match(full)
+        if m:
+            por_mc.setdefault(m.group(1), []).append(full)
+    for lista in por_mc.values():
+        lista.sort(key=_clave_build, reverse=True)
+    return por_mc
+
+def pedir_loaders(previo=None, timeout=15):
+    """Versiones de Forge (todas las builds; el listado usa la más nueva de cada versión), Fabric (versiones de
+    Minecraft soportadas + loader estable más nuevo).
+    Lo que falle conserva lo de 'previo'. Guarda la copia en disco. None si no se pudo traer nada."""
+    res = dict(previo or {})
+    traido = False
+    try:
+        forge = parsear_forge_xml(_pedir(URL_FORGE_MAVEN + "/maven-metadata.xml", timeout))
+        if forge:
+            res["forge"], traido = forge, True
+    except Exception:
+        pass
+    try:
+        juegos = json.loads(_pedir(URL_FABRIC_META + "/versions/game", timeout).decode("utf-8"))
+        loaders = json.loads(_pedir(URL_FABRIC_META + "/versions/loader", timeout).decode("utf-8"))
+        lv = next((l["version"] for l in loaders if l.get("stable")), None) or (loaders[0]["version"] if loaders else None)
+        ids = [g["version"] for g in juegos if g.get("version")]
+        if lv and ids:
+            res["fabric"], traido = {"juegos": ids, "loader": lv}, True
+    except Exception:
+        pass
+    if not traido:
+        return None
+    guardar_loaders_cache(res)
+    return res
+
+def versiones_para_perfil(manifiesto, tipos, loaders=(), remotos=None):
+    """Lista de versiones del diálogo de perfil, de la más nueva a la más vieja: [{'id', 'loader', 'instalada'}].
+    - Vanilla: solo los tipos marcados (release, snapshot, old_beta, old_alpha).
+    - Con 'mods' marcado, por cada versión de Minecraft de un tipo marcado (p. ej. Releases) se agregan los
+      cargadores marcados en 'loaders':
+      los ya instalados en .minecraft y la versión más nueva que ofrece internet ('remotos', ver pedir_loaders),
+      con 'loader' = {'tipo','mc','version'} para poder instalarla después.
+    Sin manifiesto (sin internet la primera vez) solo se ven las versiones ya instaladas."""
+    remotos = remotos or {}
+    con_mods = "mods" in tipos
     locales = listar_versiones()
     if not manifiesto:
-        return list(locales)
+        return [_entrada(n) for n in locales
+                if tipo_loader(n) is None or (con_mods and tipo_loader(n) in loaders)]
     todas = manifiesto.get("versions", [])
     conocidas = {v["id"] for v in todas}
-    hijas, sueltas = {}, []
+    hijas, sueltas = {}, []   # locales de cargadores: por versión base / sin base conocida
     for nombre in locales:
         if nombre in conocidas:
             continue
+        t = tipo_loader(nombre) or "otros"
         raiz = raiz_de(nombre)
-        (hijas.setdefault(raiz, []) if raiz in conocidas else sueltas).append(nombre)
-    ids = list(sueltas) if "mods" in tipos else []
+        (hijas.setdefault(raiz, []) if raiz in conocidas else sueltas).append((t, nombre))
+    res = [_entrada(n) for t, n in sueltas if con_mods and t in loaders]
+    forge = remotos.get("forge") or {}
+    fab = remotos.get("fabric") or {}
+    fab_juegos, fab_loader = set(fab.get("juegos") or ()), fab.get("loader")
     for v in todas:
+        mc = v["id"]
         if v.get("type") in tipos:
-            ids.append(v["id"])
-        if "mods" in tipos:
-            ids.extend(hijas.get(v["id"], []))
-    return ids
+            res.append(_entrada(mc, None, esta_instalada(mc)))
+        if not con_mods or v.get("type") not in tipos:   # los cargadores siguen a los filtros de versión (Releases...)
+            continue
+        propios = hijas.get(mc, [])
+        for t in ORDEN_LOADERS:
+            if t not in loaders:
+                continue
+            locales_t = [n for tt, n in propios if tt == t]
+            res.extend(_entrada(n) for n in locales_t)
+            if t == "forge":
+                for full in forge.get(mc, ())[:1]:   # solo la build más nueva (la lista viene ordenada)
+                    build = full.split("-", 1)[1]
+                    if not any(build.split("-")[0] in n for n in locales_t):   # ya instalada => no se repite
+                        res.append(_entrada(f"{mc}-forge-{build}", {"tipo": "forge", "mc": mc, "version": full}, False))
+            elif t == "fabric" and fab_loader and mc in fab_juegos:
+                if not any(fab_loader in n for n in locales_t):
+                    res.append(_entrada(f"fabric-loader-{fab_loader}-{mc}",
+                                        {"tipo": "fabric", "mc": mc, "version": fab_loader}, False))
+    return res
 
 def importar_mundos(juego):
     """Copia .minecraft\\saves al perfil (los originales quedan intactos). Devuelve True si salió bien."""
@@ -1519,6 +2010,7 @@ class Instalador:
         self._exitos = 0
         self._bytes = 0
         self._fallidos = []
+        self._log_limpio = False
 
     # ----- estado para la interfaz -----
     def cancelar(self):
@@ -1846,6 +2338,235 @@ class Instalador:
         self._log("No se pudo instalar ninguna versión de Java en la PC")
         return None
 
+    # ----- cargadores de mods (Forge / Fabric) -----
+    def _instalar_fabric(self, loader):
+        """Fabric no necesita instalador: Fabric Meta entrega el .json de la versión ya armado. Las librerías las
+        baja después ejecutar() (están en formato Maven). Devuelve el id de la versión instalada."""
+        self._fase("Instalando Fabric", f"Fabric Loader {loader['version']} para Minecraft {loader['mc']}…")
+        url = (f"{URL_FABRIC_META}/versions/loader/{urllib.parse.quote(loader['mc'])}/"
+               f"{urllib.parse.quote(loader['version'])}/profile/json")
+        data = self._json(url)
+        vid = str(data.get("id") or "")
+        if not vid or not data.get("mainClass"):
+            raise ErrorVersion("Fabric devolvió una versión incompleta.")
+        os.makedirs(os.path.join(carpeta_versiones, vid), exist_ok=True)
+        guardar_json_atomico(os.path.join(carpeta_versiones, vid, vid + ".json"), data)
+        self._log(f"Fabric instalado: {vid}")
+        return vid
+
+    def _java_para_instalador(self, mc):
+        """java.exe con el que correr el instalador de Forge: el de la PC si es suficientemente nuevo para ese
+        Minecraft; si no, el runtime que Mojang usa para esa versión (ya instalado por ejecutar)."""
+        java = self.asegurar_java_local()
+        try:
+            comp, mayor = java_requerido(cargar_version(mc))
+        except Exception:
+            comp, mayor = "jre-legacy", 8
+        if java and java["mayor"] >= mayor:
+            return java["ruta"]
+        for p in rutas_java(comp):
+            exe = os.path.join(os.path.dirname(p), "java.exe")
+            if os.path.isfile(exe):
+                return exe
+        return java["ruta"] if java else None
+
+    def _instalar_forge(self, loader):
+        """Baja el instalador oficial de Forge y lo corre en modo cliente sobre .minecraft (sin ventana).
+        Necesita el Minecraft base ya instalado. Devuelve el id de la versión que creó."""
+        full, mc = loader["version"], loader["mc"]
+        self._fase("Instalando Forge", "Buscando Java…")
+        exe = self._java_para_instalador(mc)
+        if not exe:
+            raise ErrorVersion("Forge necesita Java para instalarse y no se encontró ninguno.")
+        base = f"{URL_FORGE_MAVEN}/{urllib.parse.quote(full)}/forge-{urllib.parse.quote(full)}-installer.jar"
+        tmp = os.path.join(carpeta_pipolauncher, "tmp_forge")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, exist_ok=True)
+        jar = os.path.join(tmp, f"forge-{full}-installer.jar")
+        antes = set(os.listdir(carpeta_versiones))
+        try:
+            sha1 = None
+            try:  # el maven publica el SHA1 junto al archivo: si se puede leer, se verifica la descarga
+                sha1 = _pedir(base + ".sha1", 15).decode("ascii", "replace").split()[0]
+            except Exception:
+                pass
+            self._fase(f"Descargando Forge {full}", "Instalador oficial…")
+            self._descargar(base, jar, sha1=sha1)
+            self._fase(f"Instalando Forge {full}", "Esto puede tardar un par de minutos…")
+            cmd = [exe, "-Djava.awt.headless=true", "-jar", jar, "--installClient", carpeta_minecraft]
+            self._log("Instalador de Forge: " + subprocess.list2cmdline(cmd))
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            proc = subprocess.Popen(cmd, cwd=tmp, creationflags=flags, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+            cola = []
+
+            def leer():
+                for linea in proc.stdout:
+                    linea = linea.rstrip()
+                    if linea:
+                        cola.append(linea)
+                        self._log("[forge] " + linea)
+                        self._fase(f"Instalando Forge {full}", linea[:70])
+            hilo = threading.Thread(target=leer, daemon=True)
+            hilo.start()
+            limite = time.time() + 1500
+            while True:
+                try:
+                    codigo = proc.wait(timeout=0.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    if self._cancelar.is_set():
+                        proc.kill()
+                        raise Cancelado()
+                    if time.time() > limite:
+                        proc.kill()
+                        raise ErrorVersion("El instalador de Forge tardó demasiado y se detuvo.")
+            hilo.join(timeout=5)
+            if codigo != 0:
+                raise ErrorVersion("El instalador de Forge falló (código %s).\n%s" % (codigo, "\n".join(cola[-4:])))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        corto = full.split("-", 1)[1].split("-")[0]   # '47.4.10': el número de build, para reconocer la carpeta creada
+
+        def listo(d):
+            return os.path.isfile(os.path.join(carpeta_versiones, d, d + ".json"))
+        nuevos = [d for d in os.listdir(carpeta_versiones) if d not in antes and listo(d)]
+        candidatos = nuevos or [d for d in os.listdir(carpeta_versiones)
+                                if listo(d) and corto in d and "forge" in d.lower()]
+        if not candidatos:
+            raise ErrorVersion("El instalador de Forge terminó, pero no se encontró la versión instalada.")
+        vid = next((d for d in candidatos if corto in d), candidatos[0])
+        self._log(f"Forge instalado: {vid}")
+        return vid
+
+    def instalar_version(self, vid, loader=None):
+        """Deja lista una versión para jugar (como ejecutar(vids=[vid], estricto=True)). Si es de un cargador de
+        mods que todavía no está instalado ('loader' = {'tipo','mc','version'}), lo instala primero.
+        Devuelve el mismo dict que ejecutar() más 'id_final' (el id real de la versión: Forge a veces nombra distinto)."""
+        if not loader or os.path.isfile(os.path.join(carpeta_versiones, vid, vid + ".json")):
+            res = self.ejecutar(vids=[vid], estricto=True)
+            res["id_final"] = vid
+            return res
+        tipo = loader.get("tipo")
+        instaladores = {"forge": self._instalar_forge, "fabric": self._instalar_fabric}
+        if tipo not in instaladores:
+            raise ErrorVersion(f"Cargador de mods desconocido: {tipo}")
+        if tipo == "forge":  # el instalador de Forge exige el Minecraft base completo (json + jar + Java)
+            res = self.ejecutar(vids=[loader["mc"]], estricto=True)
+            if res["errores"]:
+                res["id_final"] = vid
+                return res
+        with self._lock:  # barra indeterminada mientras se instala el cargador (ejecutar() reinicia el conteo solo)
+            self._total_archivos = self._total_bytes = self._hechos = self._exitos = self._bytes = 0
+        id_final = instaladores[tipo](loader)
+        res = self.ejecutar(vids=[id_final], estricto=True)
+        res["id_final"] = id_final
+        return res
+
+    # ----- modpacks -----
+    def publicar_modpack(self, pid, nombre=None, nuevo=False):
+        """Lee los mods del perfil, los identifica en Modrinth y publica la lista en el servidor de modpacks
+        (nuevo=True crea el modpack y su código; si no, actualiza el que ya es del perfil). Guarda el resultado en el
+        perfil. Devuelve {'codigo', 'rev', 'omitidos': [mods que Modrinth no conoce], 'incluidos': n}."""
+        perfil = leer_perfil(pid)
+        if not perfil:
+            raise ErrorModpack("El perfil no existe o está dañado.")
+        mp = perfil.get("modpack") or {}
+        if not nuevo and mp.get("rol") != "creador":
+            raise ErrorModpack("Este perfil no es el creador de un modpack.")
+        self._fase("Modpack", "Leyendo los mods del perfil…")
+        mods = [m for m in listar_mods(carpeta_mods(perfil)) if m["activo"]]
+        with self._lock:
+            self._total_archivos, self._hechos = len(mods), 0
+            self._total_bytes, self._bytes = max(sum(m["tam"] for m in mods), 1), 0
+            self._fallidos = []
+
+        def avance(m):
+            with self._lock:
+                self._hechos += 1
+                self._bytes += m["tam"]
+            self._fase("Analizando mods", m["nombre"])
+        nombre = " ".join(str(nombre or mp.get("nombre") or perfil["nombre"]).split())[:80] or "Modpack"
+        self._fase("Analizando mods", "")
+        manifiesto, publicado = armar_manifiesto(perfil, mods, nombre, self._cancelar.is_set, avance)
+        with self._lock:   # barra indeterminada para el resto
+            self._total_archivos = self._total_bytes = self._hechos = self._bytes = 0
+        if self._cancelar.is_set():
+            raise Cancelado()
+        self._fase("Modpack", "Publicando el modpack…")
+        if nuevo:
+            r = api_modpack("POST", "/pack", {"manifiesto": manifiesto})
+            codigo, clave = normalizar_codigo(r.get("codigo")), str(r.get("clave") or "")
+            if not codigo or not re.fullmatch(r"[0-9a-f]{32}", clave):
+                raise ErrorModpack("El servidor de modpacks devolvió una respuesta inesperada.")
+            rev = int(r.get("rev") or 1)
+        else:
+            codigo = mp["codigo"]
+            r = api_modpack("PUT", f"/pack/{codigo}", {"manifiesto": manifiesto}, clave=desproteger(mp["clave"]))
+            clave, rev = None, int(r.get("rev") or (mp.get("rev") or 0) + 1)
+        nuevo_mp = {"rol": "creador", "codigo": codigo, "nombre": nombre, "rev": rev, "publicado": publicado,
+                    "clave": proteger(clave) if clave else mp["clave"]}
+        actualizar_perfil(pid, modpack=nuevo_mp)
+        self._log(f"Modpack publicado: {codigo} rev {rev} ({len(manifiesto['mods'])} mods, {len(manifiesto['omitidos'])} omitidos)")
+        return {"codigo": codigo, "rev": rev, "omitidos": manifiesto["omitidos"], "incluidos": len(manifiesto["mods"])}
+
+    def sincronizar_perfil(self, pid, forzar=False):
+        """Deja la carpeta de mods de un perfil conectado a un modpack igual a la versión actual del modpack:
+        baja los mods nuevos o actualizados y borra SOLO los que el modpack había puesto y ya no están.
+        Devuelve {'estado': 'nada'|'sin_conexion'|'inexistente'|'al_dia'|'actualizado', ...}."""
+        perfil = leer_perfil(pid)
+        mp = (perfil or {}).get("modpack") or {}
+        if mp.get("rol") != "usuario":
+            return {"estado": "nada"}
+        codigo = mp["codigo"]
+        self._fase("Modpack", "Buscando cambios…")
+        try:
+            info = api_modpack("GET", f"/pack/{codigo}/rev")
+            rev, inactivo = int(info.get("rev") or 0), int(info.get("inactivo_dias") or 0)
+            carpeta = carpeta_mods(perfil)
+            lock = {n: d for n, d in (mp.get("archivos") or {}).items() if archivo_mod_valido(n) and isinstance(d, dict)}
+            if not forzar and rev == int(mp.get("rev") or 0) and lock_integro(carpeta, lock):
+                return {"estado": "al_dia", "inactivo_dias": inactivo}
+            manifiesto = validar_manifiesto(api_modpack("GET", f"/pack/{codigo}").get("manifiesto"))
+        except ErrorModpack as e:
+            return {"estado": "inexistente" if (e.http == 404 and e.servidor) else "sin_conexion", "mensaje": str(e)}
+        os.makedirs(carpeta, exist_ok=True)
+        self._fase("Modpack", f"Comparando mods de «{manifiesto['nombre']}»…")
+        plan = plan_modpack(manifiesto, carpeta, lock, verificar_hash=True)
+        tareas = [(m["url"], destino, m["sha1"], m["size"]) for m, destino in plan["bajar"]]
+        with self._lock:
+            self._total_archivos, self._hechos, self._exitos, self._bytes = len(tareas), 0, 0, 0
+            self._total_bytes = sum(max(t[3], 1) for t in tareas)
+            self._fallidos = []
+        if tareas:
+            self._descargar_grupo("Descargando mods del modpack", tareas)
+        fallidos = {os.path.basename(d)[:-len(".disabled")] if d.endswith(".disabled") else os.path.basename(d)
+                    for d in self._fallidos}
+        borrados = []
+        for n in plan["borrar"]:
+            self._fase("Quitando mods que ya no están en el modpack", n)
+            quitado = False
+            for ruta in _variantes(carpeta, n):
+                if os.path.isfile(ruta):
+                    try:
+                        os.remove(ruta)
+                        quitado = True
+                    except OSError as e:
+                        self._log(f"No se pudo borrar {ruta}: {e}")
+            if quitado:
+                borrados.append(n)
+        nuevo_lock = {}
+        for m in manifiesto["mods"]:
+            if any(os.path.isfile(r) for r in _variantes(carpeta, m["archivo"])):
+                nuevo_lock[m["archivo"]] = {"sha1": m["sha1"], "size": m["size"]}
+        # lo que no se pudo borrar sigue siendo del modpack: se reintenta la próxima vez
+        for n in plan["borrar"]:
+            if n not in borrados and n in lock:
+                nuevo_lock[n] = lock[n]
+        return {"estado": "actualizado", "rev": rev, "manifiesto": manifiesto, "descargados": len(tareas) - len(fallidos),
+                "borrados": borrados, "errores": sorted(fallidos), "archivos": nuevo_lock, "iguales": plan["iguales"],
+                "inactivo_dias": inactivo}
+
     # ----- proceso completo -----
     def ejecutar(self, vids=(), java_extra=(), estricto=False, java_local=False):
         """Completa .minecraft para las versiones 'vids' (.json, librerías, assets, Java y .jar) más los
@@ -1854,9 +2575,14 @@ class Instalador:
         Devuelve {'descargados', 'mb', 'errores', 'java', 'manifiesto'}."""
         try:
             os.makedirs(carpeta_logs, exist_ok=True)
-            open(os.path.join(carpeta_logs, "instalador.log"), "w").close()
+            if not self._log_limpio:  # una instalación con cargador de mods llama a ejecutar() dos veces: un solo log
+                open(os.path.join(carpeta_logs, "instalador.log"), "w").close()
+                self._log_limpio = True
         except OSError:
             pass
+        with self._lock:  # contadores desde cero en cada pasada
+            self._total_archivos = self._total_bytes = self._hechos = self._exitos = self._bytes = 0
+            self._fallidos = []
         res = {"descargados": 0, "mb": 0, "errores": [], "java": [], "manifiesto": None, "java_local": None}
         asegurar_launcher_profiles()
         if java_local:  # primero, antes de tocar la red de Mojang: si la PC ya tiene Java no se descarga nada
@@ -2060,6 +2786,14 @@ def main():
                background=[("active", "#3a5f3a")])
     estilo.configure("Pipo.Horizontal.TProgressbar", troughcolor=C_CAMPO, background=C_VERDE,
                      bordercolor=C_BORDE, lightcolor=C_VERDE, darkcolor=C_VERDE)
+    estilo.configure("Pipo.Treeview", background=C_CAMPO, fieldbackground=C_CAMPO, foreground="white", rowheight=24,
+                     bordercolor=C_BORDE, lightcolor=C_BORDE, darkcolor=C_BORDE, borderwidth=1, font=("Segoe UI", 10))
+    estilo.map("Pipo.Treeview", background=[("selected", "#2f6a2a")], foreground=[("selected", "white")])
+    estilo.configure("Pipo.Treeview.Heading", background="#2d4a2d", foreground="white", relief="flat",
+                     font=("Segoe UI", 9, "bold"), bordercolor=C_BORDE)
+    estilo.map("Pipo.Treeview.Heading", background=[("active", "#3a5f3a")])
+    estilo.configure("Pipo.Vertical.TScrollbar", background="#2d4a2d", troughcolor=C_CAMPO, bordercolor=C_BORDE,
+                     arrowcolor="white", lightcolor="#2d4a2d", darkcolor="#2d4a2d")
     ventana.option_add("*TCombobox*Listbox.background", C_CAMPO)
     ventana.option_add("*TCombobox*Listbox.foreground", "white")
     ventana.option_add("*TCombobox*Listbox.selectBackground", C_VERDE)
@@ -2068,7 +2802,8 @@ def main():
 
     def boton(padre, texto_, color, color_h, fuente, comando, fg="white"):
         b = tk.Button(padre, text=texto_, font=fuente, bg=color, fg=fg, activebackground=color_h,
-                      activeforeground=fg, relief="flat", bd=0, cursor="hand2", command=comando)
+                      activeforeground=fg, relief="flat", bd=0, cursor="hand2", command=comando,
+                      disabledforeground="#6f826f")
         b.bind("<Enter>", lambda e: b.configure(bg=color_h) if str(b["state"]) != "disabled" else None)
         b.bind("<Leave>", lambda e: b.configure(bg=color))
         return b
@@ -2141,7 +2876,9 @@ def main():
 
     # Estado de la ventana
     estado = {"manifiesto": leer_manifiesto_cache(), "no_inst": set(), "aviso": "",
-              "inst": None, "cerrando": False, "perfiles": [], "sel": None, "cuenta": leer_cuenta(), "sesion": None}
+              "inst": None, "cerrando": False, "perfiles": [], "sel": None, "cuenta": leer_cuenta(), "sesion": None,
+              # versiones de Forge/Fabric de internet: copia en disco + estado de la consulta (idle|cargando|ok|error)
+              "remotos": leer_loaders_cache(), "rem": "idle", "aviso_mp": "", "inactivos_avisados": set()}
 
     # Línea de estado: avisos (sin conexión) y, durante una descarga, el avance
     linea = texto(canvas, W // 2, H - BARRA - 18, "", ("Segoe UI", 10, "bold"))
@@ -2173,10 +2910,10 @@ def main():
     # Botón principal (Jugar / Descargar) y, mientras se descarga, barra de progreso + cancelar
     BX, BW, BH = 606, 330, 54
     btn_jugar = boton(ventana, "JUGAR", C_VERDE, C_VERDE_H, ("Segoe UI", 17, "bold"),
-                      lambda: lanzar(), fg="#0c1a0c")
+                      lambda: antes_de_jugar(lanzar), fg="#0c1a0c")
     win_jugar = canvas.create_window(BX, YC - 2, window=btn_jugar, width=BW, height=BH, anchor="w")
     btn_descargar = boton(ventana, "DESCARGAR Y JUGAR", C_AMBAR, C_AMBAR_H, ("Segoe UI", 15, "bold"),
-                          lambda: descargar_y_lanzar(), fg="#241800")
+                          lambda: antes_de_jugar(descargar_y_lanzar), fg="#241800")
     win_descargar = canvas.create_window(BX, YC - 2, window=btn_descargar, width=BW, height=BH,
                                          anchor="w", state="hidden")
 
@@ -2297,76 +3034,216 @@ def main():
             pass
         top.focus_force()
 
+    # ----- pantallas dentro de la ventana (como la de configuración) -----
+    # Teclas de la pantalla abierta: Enter / Escape. Se pone un solo atajo global y cada pantalla fija sus acciones.
+    atajos = {"enter": None, "esc": None}
+    cache_mods = {}   # nombre y versión ya leídos de cada .jar (clave: archivo, tamaño, fecha)
+
+    def _atajo(clave):
+        def f(_e=None):
+            if atajos[clave]:
+                atajos[clave]()
+        return f
+    ventana.bind("<Return>", _atajo("enter"))
+    ventana.bind("<Escape>", _atajo("esc"))
+
+    def nuevo_panel(ancho, alto, alto_ref=None):
+        """Pantalla encima de la ventana: fondo desenfocado y una tarjeta centrada (alto_ref: alto con el que se
+        centra, por si la tarjeta crece). Devuelve (panel, x0, y0, tarjeta); los widgets se colocan sobre el panel
+        con place(x=x0+..., y=y0+...)."""
+        p = tk.Canvas(ventana, width=W, height=H, highlightthickness=0, bg="#0c160c")
+        p.es_panel = True   # para cerrar_paneles()
+        p.create_image(0, 0, image=ventana.fondo_config, anchor="nw")
+        x0, y0 = (W - ancho) // 2, (H - (alto_ref or alto)) // 2
+        tarjeta = p.create_rectangle(x0, y0, x0 + ancho, y0 + alto, fill="#142016", outline=C_BORDE, width=2)
+        p.create_rectangle(x0, y0, x0 + ancho, y0 + 4, fill=C_VERDE, outline=C_VERDE)
+        p.place(x=0, y=0)
+        return p, x0, y0, tarjeta
+
+    def colocar(w, x0, y0, x, y, ancho=None, alto=None, **kw):
+        w.place(x=x0 + x, y=y0 + y, width=ancho, height=alto, **kw)
+
+    def abrir_carpeta(ruta):
+        try:
+            os.makedirs(ruta, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(ruta)
+            else:
+                subprocess.Popen(["xdg-open", ruta])
+        except Exception as e:
+            messagebox.showerror("Carpeta", f"No se pudo abrir la carpeta:\n{e}", parent=ventana)
+
+    # Versiones de Forge/Fabric de internet: se piden UNA vez por sesión y en segundo plano (el resultado queda en
+    # estado["remotos"] y en disco). Si falla (sin internet) se reintenta la próxima vez que se abra el perfil.
+    def pedir_remotos():
+        if estado["rem"] != "idle":
+            return
+        estado["rem"] = "cargando"
+
+        def hilo():
+            d = pedir_loaders(estado["remotos"])
+            if d:
+                estado["remotos"] = d
+            estado["rem"] = "ok" if d else "error"
+        threading.Thread(target=hilo, daemon=True).start()
+
     def dialogo_perfil(perfil):
-        """Crear (perfil=None) o editar un perfil: nombre, versión (con filtros como el launcher original) y parámetros."""
+        """Crear (perfil=None) o editar un perfil, en una pantalla dentro de la ventana: nombre, versión y
+        parámetros. La versión se filtra con Releases / Snapshots / Betas / Alphas / Mods; al activar «Mods» aparece
+        una segunda fila con los cargadores (Forge, Fabric) y la lista suma las versiones de los marcados. Al editar,
+        «Gestión de mods» abre la administración de los mods del perfil."""
         editar = perfil is not None
-        top = ventana_modal("Editar perfil" if editar else "Crear nuevo perfil", 480, 470 if editar else 440)
+        ANCHO, EXTRA = 480, 30   # EXTRA: alto que suma la fila de cargadores (solo visible con «Mods» activo)
+        ALTO0 = 450 if editar else 412
+        panel, x0, y0, tarjeta = nuevo_panel(ANCHO, ALTO0, alto_ref=ALTO0 + EXTRA)
+        panel.create_text(x0 + 24, y0 + 26, text="EDITAR PERFIL" if editar else "CREAR NUEVO PERFIL", anchor="w",
+                          font=("Segoe UI", 12, "bold"), fill="white")
+        if estado["rem"] == "error":
+            estado["rem"] = "idle"
 
-        def etiqueta(y, s_):
-            tk.Label(top, text=s_, font=("Segoe UI", 9, "bold"), bg="#142016", fg=C_GRIS).place(x=24, y=y)
+        def poner(w, x, y, ancho=None, alto=None, **kw):
+            colocar(w, x0, y0, x, y, ancho, alto, **kw)
 
-        def campo(var, y):
-            e = tk.Entry(top, textvariable=var, font=("Segoe UI", 12), bg=C_CAMPO, fg="white", insertbackground="white",
-                         relief="flat", highlightthickness=1, highlightbackground=C_BORDE, highlightcolor=C_VERDE)
-            e.place(x=24, y=y, width=432, height=34)
-            return e
+        def etiqueta(s_):
+            return tk.Label(panel, text=s_, font=("Segoe UI", 9, "bold"), bg="#142016", fg=C_GRIS)
 
-        etiqueta(16, "NOMBRE DEL PERFIL")
+        def campo(var):
+            return tk.Entry(panel, textvariable=var, font=("Segoe UI", 12), bg=C_CAMPO, fg="white", insertbackground="white",
+                            relief="flat", highlightthickness=1, highlightbackground=C_BORDE, highlightcolor=C_VERDE)
+
+        poner(etiqueta("NOMBRE DEL PERFIL"), 24, 44)
         var_nombre = tk.StringVar(value=perfil["nombre"] if editar else "")
-        entrada = campo(var_nombre, 38)
+        entrada = campo(var_nombre)
+        poner(entrada, 24, 64, 432, 32)
 
-        etiqueta(88, "VERSIÓN DE MINECRAFT")
+        poner(etiqueta("VERSIÓN DE MINECRAFT"), 24, 108)
+        lbl_carga = tk.Label(panel, text="", font=("Segoe UI", 8), bg="#142016", fg="#6f826f")
+        poner(lbl_carga, 456, 110, anchor="ne")
+
+        # Estado inicial de los filtros. Al editar, el perfil de un cargador de mods abre con «Mods» y su cargador activos.
         manif = estado["manifiesto"] or {}
-        tipo_actual = next((v.get("type") for v in manif.get("versions", []) if editar and v["id"] == perfil["version"]),
-                           "mods" if editar else "release")
-        marcados = {k: tk.BooleanVar(value=(k in ("release", "mods") or k == tipo_actual)) for k, _n in TIPOS_FILTRO}
+        en_manif = {v["id"]: v.get("type") for v in manif.get("versions", [])}
+        es_mod = editar and (tipo_loader(perfil["version"]) is not None
+                             or (bool(manif) and perfil["version"] not in en_manif))
+        tipo_actual = en_manif.get(perfil["version"]) if editar else None
+        loader_ini = (((perfil.get("loader") or {}).get("tipo") or tipo_loader(perfil["version"]) or "otros")
+                      if es_mod else None)
+        marcados = {k: tk.BooleanVar(value=(k == "release" or k == tipo_actual or (k == "mods" and es_mod)))
+                    for k, _n in TIPOS_FILTRO}
+        marcados_l = {k: tk.BooleanVar(value=(k == loader_ini)) for k, _n in LOADERS_FILTRO}
         elegida = [perfil["version"] if editar else None]
-        ids_visibles = [[]]
-        fila = tk.Frame(top, bg="#142016")
-        fila.place(x=24, y=110, width=432, height=28)
-        combo_v = ttk.Combobox(top, values=[], state="readonly", font=("Segoe UI", 11), style="Pipo.TCombobox")
-        combo_v.place(x=24, y=146, width=432, height=34)
+        visibles = [[]]   # filas que muestra la lista ahora: [{'id', 'loader', 'instalada'}]
+
+        fila = tk.Frame(panel, bg="#142016")
+        poner(fila, 24, 128, 432, 26)
+        fila_l = tk.Frame(panel, bg="#142016")   # cargadores: se coloca solo con «Mods» activo (ver acomodar)
+        combo_v = ttk.Combobox(panel, values=[], state="readonly", font=("Segoe UI", 11), style="Pipo.TCombobox")
+        lbl_args = etiqueta("PARÁMETROS DE LANZAMIENTO (OPCIONAL)")
+        var_args = tk.StringVar(value=perfil["args"] if editar else "")
+        e_args = campo(var_args)
+        lbl_ayuda = tk.Label(panel, text="Ej.: -Xmx6G -Dalgo=1 --width 1280 --height 720 --server mi.servidor.com\n"
+                                         "Los de Java (-X, -D, --add-opens…) van a la JVM; los demás, al juego.",
+                             font=("Segoe UI", 8), bg="#142016", fg="#6f826f", justify="left")
+        lbl_err = tk.Label(panel, text="", font=("Segoe UI", 9), bg="#142016", fg="#e06c6c", wraplength=430, justify="left")
+
+        def acomodar():
+            """Con «Mods» activo se muestra la fila de cargadores y todo lo de abajo baja EXTRA px (la tarjeta crece)."""
+            dy = EXTRA if marcados["mods"].get() else 0
+            if dy:
+                poner(fila_l, 24, 158, 432, 26)
+            else:
+                fila_l.place_forget()
+            poner(combo_v, 24, 158 + dy, 432, 32)
+            poner(lbl_args, 24, 202 + dy)
+            poner(e_args, 24, 222 + dy, 432, 32)
+            poner(lbl_ayuda, 24, 260 + dy)
+            poner(lbl_err, 24, 290 + dy)
+            poner(btn_mods, 24, 314 + dy, 432, 34)
+            poner(b_ok, 24, 360 + dy, 212, 38)
+            poner(b_cancel, 244, 360 + dy, 212, 38)
+            if b_del is not None:
+                poner(b_del, 24, 408 + dy, 432, 28)
+            panel.coords(tarjeta, x0, y0, x0 + ANCHO, y0 + ALTO0 + dy)
 
         def recargar():
             tipos = {k for k, v in marcados.items() if v.get()}
-            ids = versiones_para_perfil(estado["manifiesto"], tipos)
-            if editar and perfil["version"] not in ids:
-                ids.insert(0, perfil["version"])  # la del perfil siempre se ve, aunque su filtro esté apagado
-            ids_visibles[0] = ids
-            conocidas = {v["id"] for v in manif.get("versions", [])}
-            combo_v["values"] = [(PREFIJO_NO_INSTALADA if (i in conocidas and not esta_instalada(i)) else "") + i
-                                 for i in ids]
+            cargs = {k for k, v in marcados_l.items() if v.get()} if "mods" in tipos else set()
+            if cargs & {"forge", "fabric"}:
+                pedir_remotos()
+                if estado["rem"] == "cargando":
+                    esperar_remotos()
+            entradas = versiones_para_perfil(estado["manifiesto"], tipos, cargs, estado["remotos"])
+            if editar and not any(e["id"] == perfil["version"] for e in entradas):
+                v = perfil["version"]  # la del perfil siempre se ve, aunque su filtro esté apagado
+                ya = esta_instalada(v) or (v not in en_manif and os.path.isfile(
+                    os.path.join(carpeta_versiones, v, v + ".json")))
+                entradas.insert(0, _entrada(v, perfil.get("loader"), ya))
+            visibles[0] = entradas
+            ids = [e["id"] for e in entradas]
+            combo_v["values"] = [("" if e["instalada"] else PREFIJO_NO_INSTALADA) + e["id"] for e in entradas]
             if elegida[0] not in ids:
                 ultima = (manif.get("latest") or {}).get("release")
-                elegida[0] = (next((i for i in ids if esta_instalada(i)), None) or (ultima if ultima in ids else None)
-                              or (ids[0] if ids else None))
+                elegida[0] = (next((e["id"] for e in entradas if e["instalada"]), None)
+                              or (ultima if ultima in ids else None) or (ids[0] if ids else None))
             if elegida[0] in ids:
                 combo_v.current(ids.index(elegida[0]))
             else:
                 combo_v.set("")
+            if "mods" in tipos and not cargs:
+                aviso = "Elegí un cargador de mods"
+            elif cargs & {"forge", "fabric"} and estado["rem"] == "cargando":
+                aviso = "Cargando versiones de mods…"
+            elif cargs & {"forge", "fabric"} and estado["rem"] == "error" and not estado["remotos"]:
+                aviso = "Sin conexión: solo se ven las ya instaladas"
+            else:
+                aviso = ""
+            lbl_carga.configure(text=aviso)
+
+        vigilando = [False]
+
+        def esperar_remotos():
+            """Mientras se traen las versiones de internet, vuelve a armar la lista apenas llegan."""
+            if vigilando[0]:
+                return
+            vigilando[0] = True
+
+            def paso():
+                if not panel.winfo_exists():
+                    vigilando[0] = False
+                    return
+                if estado["rem"] == "cargando":
+                    panel.after(200, paso)
+                    return
+                vigilando[0] = False
+                recargar()
+            panel.after(200, paso)
+
+        def al_mods():
+            acomodar()
+            recargar()
 
         def al_elegir_v(_e=None):
             i = combo_v.current()
-            elegida[0] = ids_visibles[0][i] if 0 <= i < len(ids_visibles[0]) else None
+            elegida[0] = visibles[0][i]["id"] if 0 <= i < len(visibles[0]) else None
             combo_v.selection_clear()
         combo_v.bind("<<ComboboxSelected>>", al_elegir_v)
 
-        for k, nombre_f in TIPOS_FILTRO:
-            tk.Checkbutton(fila, text=nombre_f, variable=marcados[k], indicatoron=False, command=recargar,
+        def filtro(padre, texto_, var, comando):
+            tk.Checkbutton(padre, text=texto_, variable=var, indicatoron=False, command=comando,
                            font=("Segoe UI", 8, "bold"), bg=C_CAMPO, fg="white", selectcolor="#3f7a2a",
                            activebackground="#2d4a2d", activeforeground="white", relief="flat", bd=0,
                            cursor="hand2", padx=8, pady=3, highlightthickness=1,
                            highlightbackground=C_BORDE).pack(side="left", padx=(0, 5))
-        recargar()
 
-        etiqueta(196, "PARÁMETROS DE LANZAMIENTO (OPCIONAL)")
-        var_args = tk.StringVar(value=perfil["args"] if editar else "")
-        campo(var_args, 218)
-        tk.Label(top, text="Ej.: -Xmx6G -Dalgo=1 --width 1280 --height 720 --server mi.servidor.com\n"
-                           "Los de Java (-X, -D, --add-opens…) van a la JVM; los demás, al juego.",
-                 font=("Segoe UI", 8), bg="#142016", fg="#6f826f", justify="left").place(x=24, y=258)
-        lbl_err = tk.Label(top, text="", font=("Segoe UI", 9), bg="#142016", fg="#e06c6c", wraplength=430, justify="left")
-        lbl_err.place(x=24, y=298)
+        for k, nombre_f in TIPOS_FILTRO:
+            filtro(fila, nombre_f, marcados[k], al_mods if k == "mods" else recargar)
+        tk.Label(fila_l, text="↳", font=("Segoe UI", 11, "bold"), bg="#142016", fg=C_GRIS).pack(side="left", padx=(10, 8))
+        for k, nombre_f in LOADERS_FILTRO:
+            filtro(fila_l, nombre_f, marcados_l[k], recargar)
+
+        def cerrar():
+            atajos["enter"] = atajos["esc"] = None
+            panel.destroy()
 
         def guardar_p():
             vid = elegida[0]
@@ -2377,24 +3254,25 @@ def main():
             if err:
                 lbl_err.configure(text=err)
                 return
+            loader = next((e["loader"] for e in visibles[0] if e["id"] == vid), None)  # Forge/Fabric aún sin instalar
             nombre = " ".join(var_nombre.get().split()) or vid
             if editar and vid != perfil["version"] and not messagebox.askyesno(
                     "Cambiar versión", "Vas a cambiar la versión de este perfil.\n\nSus mods y mundos se conservan, "
                                        "pero pueden no ser compatibles con la versión nueva.\n\n¿Continuar?",
-                    parent=top):
+                    parent=ventana):
                 return
             try:
                 if editar:
-                    actualizar_perfil(perfil["id"], nombre=nombre, version=vid, args=var_args.get().strip())
+                    actualizar_perfil(perfil["id"], nombre=nombre, version=vid, args=var_args.get().strip(), loader=loader)
                     pid = perfil["id"]
                 else:
-                    pid = crear_perfil(nombre, vid, var_args.get())["id"]
+                    pid = crear_perfil(nombre, vid, var_args.get(), loader)["id"]
             except (OSError, ValueError) as e:
-                messagebox.showerror("Perfil", f"No se pudo guardar el perfil:\n{e}", parent=top)
+                messagebox.showerror("Perfil", f"No se pudo guardar el perfil:\n{e}", parent=ventana)
                 return
             cfg["perfil"], cfg["version"] = pid, vid
             guardar_config(cfg)
-            top.destroy()
+            cerrar()
             refrescar_lista(seleccion=pid)
 
         def eliminar_p():
@@ -2403,27 +3281,781 @@ def main():
                     "Eliminar perfil",
                     f"¿Eliminar el perfil «{perfil['nombre']}»?\n\nSe borra su carpeta de juego (mods, mundos, opciones y "
                     f"capturas): {mb:.0f} MB.\nNo se puede deshacer. La versión de Minecraft no se borra.",
-                    icon="warning", default="no", parent=top):
+                    icon="warning", default="no", parent=ventana):
                 return
             try:
                 eliminar_perfil(perfil["id"])
             except (OSError, ValueError) as e:
-                messagebox.showerror("Perfil", f"No se pudo eliminar el perfil:\n{e}", parent=top)
+                messagebox.showerror("Perfil", f"No se pudo eliminar el perfil:\n{e}", parent=ventana)
                 return
             if cfg["perfil"] == perfil["id"]:
                 cfg["perfil"] = ""
-            top.destroy()
+            cerrar()
             refrescar_lista()
 
-        boton(top, "GUARDAR" if editar else "CREAR PERFIL", C_VERDE, C_VERDE_H, ("Segoe UI", 12, "bold"), guardar_p,
-              fg="#0c1a0c").place(x=24, y=348, width=212, height=40)
-        boton(top, "Cancelar", "#2a3d2a", "#3a5a3a", ("Segoe UI", 11), top.destroy).place(x=244, y=348, width=212, height=40)
-        if editar:
-            boton(top, "Eliminar perfil", "#6e2a2a", "#8e3a3a", ("Segoe UI", 9), eliminar_p).place(
-                x=24, y=402, width=432, height=30)
-        top.bind("<Return>", lambda _e: guardar_p())
+        btn_mods = boton(panel, "GESTIÓN DE MODS" if editar else "GESTIÓN DE MODS  (disponible al guardar el perfil)",
+                         "#2a3d2a", "#3a5a3a", ("Segoe UI", 10, "bold"),
+                         (lambda: dialogo_mods(perfil)) if editar else (lambda: None))
+        if not editar:
+            btn_mods.configure(state="disabled")
+        b_ok = boton(panel, "GUARDAR" if editar else "CREAR PERFIL", C_VERDE, C_VERDE_H, ("Segoe UI", 12, "bold"), guardar_p,
+                     fg="#0c1a0c")
+        b_cancel = boton(panel, "Cancelar", "#2a3d2a", "#3a5a3a", ("Segoe UI", 11), cerrar)
+        b_del = boton(panel, "Eliminar perfil", "#6e2a2a", "#8e3a3a", ("Segoe UI", 9), eliminar_p) if editar else None
+        atajos["enter"], atajos["esc"] = guardar_p, cerrar
+        acomodar()
+        recargar()
+        entrada.focus_set()
+
+    # ----- gestión de mods del perfil -----
+    def tarjeta_opcion(padre, titulo_, desc, comando, activa=True):
+        """Opción grande con título y descripción (pantalla de Gestión de mods). Si no está activa, se ve apagada."""
+        base, sobre = ("#1f3a1f", "#2d5a2d") if activa else ("#182218", "#182218")
+        marco = tk.Frame(padre, bg=base, highlightthickness=1, highlightbackground=C_BORDE if activa else "#2a3a2a",
+                         cursor="hand2" if activa else "")
+        t = tk.Label(marco, text=titulo_, font=("Segoe UI", 12, "bold"), bg=base,
+                     fg="white" if activa else "#6f826f", anchor="w")
+        d = tk.Label(marco, text=desc, font=("Segoe UI", 9), bg=base, fg=C_GRIS if activa else "#586a58",
+                     anchor="w", justify="left")
+        t.pack(fill="x", padx=16, pady=(10, 0))
+        d.pack(fill="x", padx=16, pady=(2, 10))
+        if activa:
+            def pintar(color):
+                for w in (marco, t, d):
+                    w.configure(bg=color)
+            for w in (marco, t, d):
+                w.bind("<Enter>", lambda _e: pintar(sobre))
+                w.bind("<Leave>", lambda _e: pintar(base))
+                w.bind("<Button-1>", lambda _e: comando())
+        return marco
+
+    def dialogo_mods(perfil):
+        """Pantalla de Gestión de mods del perfil: Administrar mods / Crear modpack / Utilizar modpack (o, si el perfil
+        ya tiene uno, el acceso a su modpack)."""
+        previos = dict(atajos)
+        perfil = leer_perfil(perfil["id"]) or perfil   # puede haber cambiado (modpack) desde que se abrió el perfil
+        carpeta = carpeta_mods(perfil)
+        mp = perfil.get("modpack") or {}
+        rol = mp.get("rol")
+        panel, x0, y0, _t = nuevo_panel(560, 372)
+        panel.create_text(x0 + 24, y0 + 32, text="GESTIÓN DE MODS", anchor="w", font=("Segoe UI", 14, "bold"), fill="white")
+        panel.create_text(x0 + 24, y0 + 56, text=f"Perfil «{perfil['nombre']}»  ·  Minecraft {perfil['version']}",
+                          anchor="w", font=("Segoe UI", 9), fill=C_GRIS)
+
+        def volver():
+            atajos.update(previos)
+            panel.destroy()
+
+        colocar(tarjeta_opcion(panel, "Administrar mods",
+                               "Ver, activar, desactivar, agregar o eliminar los mods de este perfil.",
+                               lambda: dialogo_admin_mods(perfil, carpeta)), x0, y0, 24, 86, 512, 66)
+        if rol == "creador":
+            c2 = tarjeta_opcion(panel, f"Mi modpack  ·  {mp['codigo']}",
+                                "Ver el código, publicar cambios o dejar de compartir.",
+                                lambda: dialogo_modpack(perfil["id"]))
+            c3 = tarjeta_opcion(panel, "Utilizar modpack", "No disponible: este perfil es el creador de un modpack.",
+                                None, activa=False)
+        elif rol == "usuario":
+            c2 = tarjeta_opcion(panel, "Crear modpack", "No disponible: este perfil está conectado a un modpack.",
+                                None, activa=False)
+            c3 = tarjeta_opcion(panel, f"Modpack conectado  ·  {mp.get('nombre', '')}",
+                                f"Código {mp['codigo']}  ·  buscar actualizaciones o desconectar.",
+                                lambda: dialogo_modpack(perfil["id"]))
+        else:
+            c2 = tarjeta_opcion(panel, "Crear modpack",
+                                "Compartí los mods de este perfil con un código para que otros se conecten.",
+                                lambda: dialogo_crear_modpack(perfil["id"]))
+            c3 = tarjeta_opcion(panel, "Utilizar modpack",
+                                "Conectá este perfil al modpack de otra persona con su código.",
+                                lambda: dialogo_usar_modpack(perfil["id"]))
+        colocar(c2, x0, y0, 24, 164, 512, 66)
+        colocar(c3, x0, y0, 24, 242, 512, 66)
+        colocar(boton(panel, "←  Volver", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver), x0, y0, 24, 326, 130, 32)
+        atajos["enter"], atajos["esc"] = None, volver
+
+    def dialogo_admin_mods(perfil, carpeta):
+        """Lista de los mods de la carpeta del perfil, con activar/desactivar, agregar, eliminar y abrir la carpeta."""
+        previos = dict(atajos)
+        AW, AH = 760, 470
+        panel, x0, y0, _t = nuevo_panel(AW, AH)
+
+        def poner(w, x, y, ancho=None, alto=None, **kw):
+            colocar(w, x0, y0, x, y, ancho, alto, **kw)
+
+        panel.create_text(x0 + 24, y0 + 30, text="ADMINISTRAR MODS", anchor="w", font=("Segoe UI", 13, "bold"), fill="white")
+        panel.create_text(x0 + 24, y0 + 52, text=carpeta, anchor="w", font=("Segoe UI", 8), fill="#6f826f")
+        lbl_total = tk.Label(panel, text="", font=("Segoe UI", 9, "bold"), bg="#142016", fg=C_GRIS)
+        poner(lbl_total, AW - 24, 24, anchor="ne")
+
+        columnas = (("estado", "Estado", 92), ("nombre", "Nombre", 226), ("version", "Versión", 150),
+                    ("archivo", "Archivo", 168), ("tam", "Tamaño", 60))
+        arbol = ttk.Treeview(panel, columns=[c[0] for c in columnas], show="headings", selectmode="extended",
+                             style="Pipo.Treeview")
+        for k, titulo_c, ancho_c in columnas:
+            arbol.heading(k, text=titulo_c, anchor="w")
+            arbol.column(k, width=ancho_c, minwidth=50, anchor="w", stretch=(k == "nombre"))
+        arbol.tag_configure("off", foreground="#7d8f7d")
+        barra_v = ttk.Scrollbar(panel, orient="vertical", command=arbol.yview, style="Pipo.Vertical.TScrollbar")
+        arbol.configure(yscrollcommand=barra_v.set)
+        poner(arbol, 24, 76, AW - 48 - 16, 266)
+        poner(barra_v, AW - 24 - 16, 76, 16, 266)
+        lbl_msg = tk.Label(panel, text="", font=("Segoe UI", 9), bg="#142016", fg=C_GRIS, anchor="w", justify="left",
+                           wraplength=AW - 48)
+        poner(lbl_msg, 24, 402, AW - 48, 18)
+
+        datos = {}   # iid de la fila -> mod
+        carga = {"ocupado": False, "otra": False}
+
+        def llenar(mods, reseleccionar=()):
+            arbol.delete(*arbol.get_children())
+            datos.clear()
+            elegir = []
+            for i, m in enumerate(mods):
+                iid = str(i)
+                datos[iid] = m
+                arbol.insert("", "end", iid=iid, tags=() if m["activo"] else ("off",),
+                             values=("Activo" if m["activo"] else "Desactivado", m["nombre"], m["version"] or "—",
+                                     m["archivo"], fmt_tam(m["tam"])))
+                if m["archivo"] in reseleccionar:
+                    elegir.append(iid)
+            if elegir:
+                arbol.selection_set(elegir)
+                arbol.see(elegir[0])
+            activos = sum(1 for m in mods if m["activo"])
+            lbl_total.configure(text=f"{len(mods)} mods  ·  {activos} activos")
+            if not mods:
+                lbl_msg.configure(text="Todavía no hay mods en esta carpeta. Usá «Agregar mods…» o copiá archivos "
+                                       ".jar a la carpeta.")
+            else:
+                al_seleccionar()
+
+        def cargar(reseleccionar=()):
+            """Lee la carpeta en segundo plano (abrir cada .jar para leer su nombre puede tardar con muchos mods)."""
+            if carga["ocupado"]:
+                carga["otra"] = True
+                return
+            carga["ocupado"] = True
+            lbl_msg.configure(text="Leyendo mods…")
+            r = {}
+
+            def hilo():
+                r["mods"] = listar_mods(carpeta, cache_mods)
+                r["fin"] = True
+            threading.Thread(target=hilo, daemon=True).start()
+
+            def esperar():
+                if not panel.winfo_exists():
+                    return
+                if not r.get("fin"):
+                    panel.after(80, esperar)
+                    return
+                carga["ocupado"] = False
+                llenar(r["mods"], reseleccionar)
+                if carga["otra"]:
+                    carga["otra"] = False
+                    cargar(reseleccionar)
+            esperar()
+
+        def elegidos():
+            return [datos[i] for i in arbol.selection() if i in datos]
+
+        def al_seleccionar(_e=None):
+            ms = elegidos()
+            if len(ms) == 1:
+                m = ms[0]
+                lbl_msg.configure(text=f"{m['archivo']}  ·  {fmt_tam(m['tam'])}"
+                                       + ("" if m["activo"] else "  ·  desactivado (el juego lo ignora)"))
+            elif ms:
+                lbl_msg.configure(text=f"{len(ms)} mods seleccionados")
+            elif datos:
+                lbl_msg.configure(text="Elegí uno o varios mods de la lista (doble clic para activar o desactivar).")
+        arbol.bind("<<TreeviewSelect>>", al_seleccionar)
+
+        def alternar():
+            ms = elegidos()
+            if not ms:
+                lbl_msg.configure(text="Elegí uno o varios mods de la lista.")
+                return
+            fallos, nuevos = [], set()
+            for m in ms:
+                try:
+                    nuevos.add(os.path.basename(alternar_mod(m["ruta"])))
+                except OSError as e:
+                    fallos.append(f"{m['archivo']}: {e}")
+            cargar(nuevos)
+            if fallos:
+                messagebox.showwarning("Mods", "No se pudo cambiar:\n" + "\n".join(fallos[:8]), parent=ventana)
+
+        def doble_clic(e):
+            if arbol.identify_region(e.x, e.y) == "cell":
+                alternar()
+        arbol.bind("<Double-1>", doble_clic)
+
+        def agregar():
+            rutas = filedialog.askopenfilenames(parent=ventana, title="Elegí los mods (.jar) a agregar",
+                                                filetypes=[("Mods (.jar)", "*.jar"), ("Todos los archivos", "*.*")])
+            if not rutas:
+                return
+            try:
+                copiados, omitidos = agregar_mods(carpeta, rutas)
+            except OSError as e:
+                messagebox.showerror("Mods", f"No se pudo usar la carpeta de mods:\n{e}", parent=ventana)
+                return
+            cargar(set(copiados))
+            if omitidos:
+                messagebox.showinfo("Mods", "No se agregaron:\n" + "\n".join(f"•  {n}: {m}" for n, m in omitidos[:10]),
+                                    parent=ventana)
+
+        def eliminar():
+            ms = elegidos()
+            if not ms:
+                lbl_msg.configure(text="Elegí uno o varios mods de la lista.")
+                return
+            lista = "\n".join("•  " + m["nombre"] for m in ms[:8]) + (f"\n…y {len(ms) - 8} más" if len(ms) > 8 else "")
+            if not messagebox.askyesno("Eliminar mods", f"¿Eliminar {len(ms)} mod(s) de este perfil?\n\n{lista}\n\n"
+                                       "El archivo se borra de la carpeta y no se puede deshacer.",
+                                       icon="warning", default="no", parent=ventana):
+                return
+            fallos = []
+            for m in ms:
+                try:
+                    eliminar_mod(m["ruta"])
+                except (OSError, ValueError) as e:
+                    fallos.append(f"{m['archivo']}: {e}")
+            cargar()
+            if fallos:
+                messagebox.showwarning("Mods", "No se pudo eliminar:\n" + "\n".join(fallos[:8]), parent=ventana)
+
+        def volver():
+            atajos.update(previos)
+            panel.destroy()
+
+        BW, GAP = 165, 12
+        for i, (texto_b, cmd, col, colh) in enumerate((
+                ("Abrir carpeta", lambda: abrir_carpeta(carpeta), "#2a3d2a", "#3a5a3a"),
+                ("Agregar mods…", agregar, C_VERDE, C_VERDE_H),
+                ("Activar / Desactivar", alternar, "#2a3d2a", "#3a5a3a"),
+                ("Eliminar", eliminar, "#6e2a2a", "#8e3a3a"))):
+            poner(boton(panel, texto_b, col, colh, ("Segoe UI", 10, "bold" if col == C_VERDE else "normal"), cmd,
+                        fg="#0c1a0c" if col == C_VERDE else "white"), 24 + i * (BW + GAP), 350, BW, 34)
+        poner(boton(panel, "←  Volver", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver), 24, 428, 130, 30)
+        atajos["enter"], atajos["esc"] = None, volver
+        cargar()
+
+    # ----- modpacks: crear, utilizar, publicar, sincronizar -----
+    def cerrar_paneles():
+        """Cierra todas las pantallas apiladas (perfil, gestión de mods...) y vuelve a la ventana principal."""
+        for w in ventana.winfo_children():
+            if getattr(w, "es_panel", False):
+                w.destroy()
+        atajos["enter"] = atajos["esc"] = None
+
+    def msg_error(e):
+        return str(e) if isinstance(e, ErrorModpack) else f"Ocurrió un error:\n{e}"
+
+    def alerta_mods(nombres, creador=False):
+        """Ventana aparte con los mods que no se pudieron encontrar. Espera a que se cierre."""
+        top = ventana_modal("Atención", 500, 420)
+        fondo = "#142016"
+        tk.Label(top, text="Atención", font=("Segoe UI", 16, "bold"), bg=fondo, fg=C_AMBAR,
+                 anchor="w").pack(fill="x", padx=24, pady=(18, 0))
+        tk.Label(top, text="Estos mods no fueron posibles de encontrar:", font=("Segoe UI", 10), bg=fondo,
+                 fg="white", anchor="w").pack(fill="x", padx=24, pady=(4, 8))
+        marco = tk.Frame(top, bg=C_BORDE)
+        marco.pack(fill="both", expand=True, padx=24)
+        cuadro = tk.Text(marco, font=("Segoe UI", 10), bg=C_CAMPO, fg="white", relief="flat", bd=0, wrap="word",
+                         padx=10, pady=8, cursor="arrow", height=8)
+        sb = ttk.Scrollbar(marco, orient="vertical", command=cuadro.yview, style="Pipo.Vertical.TScrollbar")
+        cuadro.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 1), pady=1)
+        cuadro.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+        cuadro.insert("1.0", "\n".join("•  " + n for n in nombres))
+        cuadro.configure(state="disabled")
+        pie = ("No se incluyen en el modpack: quienes se conecten no los van a recibir. Para compartirlos hay que "
+               "pasárselos por otro medio." if creador else
+               "Contactá con el creador del modpack, enviale esto como captura para que pueda ayudarte.")
+        tk.Label(top, text=pie, font=("Segoe UI", 8), bg=fondo, fg="#7d8f7d", anchor="w", justify="left",
+                 wraplength=450).pack(fill="x", padx=24, pady=(8, 0))
+        boton(top, "Entendido", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), top.destroy,
+              fg="#0c1a0c").pack(pady=14, ipadx=26, ipady=4)
+        top.protocol("WM_DELETE_WINDOW", top.destroy)
         top.bind("<Escape>", lambda _e: top.destroy())
         abrir_modal(top)
+        ventana.wait_window(top)
+
+    def texto_cambios(c):
+        def bloque(titulo_b, lista):
+            if not lista:
+                return []
+            return [titulo_b] + ["     " + n for n in lista[:6]] + ([f"     …y {len(lista) - 6} más"] if len(lista) > 6 else [])
+        t = (bloque("Agregados:", c["agregados"]) + bloque("Actualizados:", c["cambiados"])
+             + bloque("Quitados:", c["quitados"]))
+        if c["version"]:
+            t.append("Cambió la versión de Minecraft o del cargador del perfil.")
+        return "\n".join(t)
+
+    def consultar_cambios(pid, al_terminar):
+        """Compara los mods del perfil creador con lo publicado (con barra de progreso). al_terminar(cambios|None)."""
+        def job(inst):
+            inst._fase("Modpack", "Buscando cambios en tus mods…")
+            p = leer_perfil(pid)
+            return cambios_sin_publicar(p["modpack"].get("publicado"), listar_mods(carpeta_mods(p), cache_mods), p["version"])
+
+        def fin(salida):
+            if "error" in salida:
+                messagebox.showerror("Modpack", msg_error(salida["error"]), parent=ventana)
+            al_terminar(salida.get("res"))
+        correr_trabajo(job, fin)
+
+    def publicar_ui(pid, nuevo=False, nombre=None, luego=None):
+        """Publica el modpack (con progreso). luego(resultado|None) al terminar; muestra la alerta de mods no encontrados."""
+        def fin(salida):
+            if salida.get("cancelado"):
+                messagebox.showinfo("Modpack", "Se canceló: el modpack no se publicó.", parent=ventana)
+                if luego:
+                    luego(None)
+                return
+            if "error" in salida:
+                messagebox.showerror("Modpack", "No se pudo publicar el modpack.\n\n" + msg_error(salida["error"]),
+                                     parent=ventana)
+                if luego:
+                    luego(None)
+                return
+            refrescar_lista(seleccion=pid)
+            r = salida["res"]
+            if r["omitidos"]:
+                alerta_mods(r["omitidos"], creador=True)
+            if luego:
+                luego(r)
+        correr_trabajo(lambda inst: inst.publicar_modpack(pid, nombre, nuevo), fin)
+
+    def pack_perdido(pid):
+        """El modpack ya no existe en el servidor (el creador lo eliminó o dejó de abrir el launcher): se avisa y el
+        perfil se desconecta, conservando los mods que tiene."""
+        p = leer_perfil(pid)
+        mp = (p or {}).get("modpack") or {}
+        if not p or mp.get("rol") != "usuario":
+            return
+        messagebox.showwarning(
+            "Modpack no disponible",
+            f"¡Atención!\n\nEl modpack «{mp.get('nombre', '')}» que utilizabas para el perfil «{p['nombre']}» ya no se "
+            "encuentra disponible.\n\nPuede que su creador lo haya eliminado o que haya dejado de usar el launcher.\n\n"
+            "Tu perfil se desconectó del modpack y conserva los mods que ya tenía, pero no va a recibir más cambios. "
+            f"Si el creador publica uno nuevo, pedile el código y conectalo con «Utilizar modpack».\n\nCódigo anterior: {mp['codigo']}",
+            parent=ventana)
+        actualizar_perfil(pid, modpack=None)
+        refrescar_lista(seleccion=pid)
+
+    def sincronizar_ui(pid, luego=None, forzar=False, manual=False):
+        """Deja los mods del perfil igual que el modpack (con progreso). 'luego' sigue con el juego; manual = lo pidió
+        el jugador (se muestran resultados aunque no haya cambios)."""
+        def seguir():
+            if luego:
+                luego()
+
+        def fin(salida):
+            if salida.get("cancelado"):
+                messagebox.showinfo("Modpack", "Se canceló la actualización del modpack.\nSe retoma la próxima vez.",
+                                    parent=ventana)
+                return
+            if "error" in salida:
+                messagebox.showerror("Modpack", msg_error(salida["error"]), parent=ventana)
+                if luego and messagebox.askyesno("Modpack", "¿Jugar de todos modos?", parent=ventana):
+                    luego()
+                return
+            r = salida["res"]
+            est = r["estado"]
+            dias = r.get("inactivo_dias") or 0
+            if dias >= 45 and pid not in estado["inactivos_avisados"]:
+                estado["inactivos_avisados"].add(pid)
+                messagebox.showwarning("Modpack", f"El creador de este modpack no abre el launcher hace {dias} días.\n\n"
+                                       "Si pasan 90 días sin actividad, el modpack se elimina solo. Tus mods actuales "
+                                       "no se pierden.", parent=ventana)
+            if est == "sin_conexion":
+                if manual:
+                    messagebox.showwarning("Modpack", r["mensaje"], parent=ventana)
+                else:
+                    estado["aviso"] = "Sin conexión con el modpack: se juega con los mods actuales."
+                    cambiar_texto(linea, estado["aviso"])
+                seguir()
+            elif est == "inexistente":
+                pack_perdido(pid)
+                seguir()
+            elif est == "al_dia":
+                if manual:
+                    messagebox.showinfo("Modpack", "Tu perfil ya está al día con el modpack.", parent=ventana)
+                seguir()
+            elif est == "actualizado":
+                aplicar_sync(pid, r, luego, manual)
+            else:
+                seguir()
+        correr_trabajo(lambda inst: inst.sincronizar_perfil(pid, forzar), fin)
+
+    def aplicar_sync(pid, r, luego, manual):
+        p = leer_perfil(pid)
+        if not p:
+            return
+        m = r["manifiesto"]
+        mp = dict(p["modpack"])
+        mp.update(nombre=m["nombre"], archivos=r["archivos"])
+        avisar = list(m["omitidos"]) if (manual or m["omitidos"] != mp.get("avisados")) else []   # no repetir el mismo aviso
+        mp["avisados"] = list(m["omitidos"])
+        if not r["errores"]:
+            mp["rev"] = r["rev"]   # con errores no se anota: se reintenta en el próximo inicio
+        cambios = {"modpack": mp}
+        cambio_version = m["version"] != p["version"]
+        if cambio_version:
+            cambios.update(version=m["version"], loader=m["loader"])
+        actualizar_perfil(pid, **cambios)
+        refrescar_lista(seleccion=pid)
+        pendientes = avisar + [f"{n}  (no se pudo descargar)" for n in r["errores"]]
+        if pendientes:
+            alerta_mods(pendientes)
+        if cambio_version:
+            messagebox.showinfo("Modpack", f"El modpack «{m['nombre']}» usa Minecraft {m['version']}"
+                                + (f" con {m['loader']['tipo'].capitalize()}" if m["loader"] else "")
+                                + ".\nTu perfil se actualizó a esa versión.", parent=ventana)
+        resumen = (f"Modpack «{m['nombre']}» al día.\n\n  •  Mods descargados o actualizados: {r['descargados']}\n"
+                   f"  •  Mods quitados: {len(r['borrados'])}")
+        if luego:
+            actual = perfil_actual()
+            if cambio_version and actual and actual["version"] in estado["no_inst"]:
+                descargar_y_lanzar()   # la versión/cargador nuevo todavía no está instalado: se instala y se juega
+            else:
+                luego()
+        elif manual:
+            extra = ("\n\nTocá «DESCARGAR Y JUGAR» para instalar la versión del modpack."
+                     if cambio_version and (perfil_actual() or {}).get("version") in estado["no_inst"] else "")
+            messagebox.showinfo("Modpack", resumen + extra, parent=ventana)
+
+    def antes_de_jugar(siguiente):
+        """Antes de arrancar: si el perfil está conectado a un modpack lo actualiza; si es el creador y hay cambios sin
+        publicar, pregunta si publicarlos."""
+        p = perfil_actual()
+        mp = (p or {}).get("modpack")
+        if not p or not mp or not URL_MODPACK_API:
+            siguiente()
+            return
+        if mp.get("rol") == "usuario":
+            sincronizar_ui(p["id"], siguiente)
+        elif mp.get("rol") == "creador":
+            def decidir(c):
+                if not c or not hay_cambios(c):
+                    siguiente()
+                    return
+                r = messagebox.askyesnocancel(
+                    f"Modpack «{mp.get('nombre', '')}»",
+                    "Hiciste cambios en los mods de tu modpack que todavía no están publicados:\n\n"
+                    f"{texto_cambios(c)}\n\n¿Publicarlos para los usuarios conectados?\n\n"
+                    "Sí = publicar y jugar\nNo = jugar sin publicar (te lo vuelvo a preguntar la próxima vez)\n"
+                    "Cancelar = no jugar", parent=ventana)
+                if r is None:
+                    return
+                if r:
+                    publicar_ui(p["id"], luego=lambda _r: siguiente())
+                else:
+                    siguiente()
+            consultar_cambios(p["id"], decidir)
+        else:
+            siguiente()
+
+    def revisar_modpacks_al_abrir():
+        """Al abrir el launcher: SOLO si hay perfiles conectados a un modpack, mira (sin descargar nada) si cambió.
+        Los cambios se aplican solos al jugar ese perfil."""
+        ligados = [p for p in estado["perfiles"] if (p.get("modpack") or {}).get("rol") == "usuario"]
+        creados = [p for p in estado["perfiles"] if (p.get("modpack") or {}).get("rol") == "creador"]
+        if not (ligados or creados) or not URL_MODPACK_API:
+            return
+        r = {}
+
+        def hilo():
+            pend, perdidos, perdidos_c = [], [], []
+            for p in ligados:
+                mp = p["modpack"]
+                try:
+                    rev = int(api_modpack("GET", f"/pack/{mp['codigo']}/rev", timeout=10).get("rev") or 0)
+                    if rev != int(mp.get("rev") or 0) or not lock_integro(carpeta_mods(p), mp.get("archivos") or {}):
+                        pend.append(p["nombre"])
+                except ErrorModpack as e:
+                    if e.http == 404 and e.servidor:
+                        perdidos.append(p["id"])
+            for p in creados:   # «sigo vivo»: mientras el creador abre el launcher, su modpack no caduca
+                mp = p["modpack"]
+                try:
+                    api_modpack("PUT", f"/pack/{mp['codigo']}/latido", clave=desproteger(mp["clave"]), timeout=10)
+                except ErrorModpack as e:
+                    if e.http == 404 and e.servidor:
+                        perdidos_c.append(p["id"])
+                except Exception:
+                    pass
+            r["pend"], r["perdidos"], r["perdidos_c"], r["fin"] = pend, perdidos, perdidos_c, True
+        threading.Thread(target=hilo, daemon=True).start()
+
+        def sondear():
+            if not r.get("fin"):
+                ventana.after(200, sondear)
+                return
+            for pid in r["perdidos"]:
+                pack_perdido(pid)
+            for pid in r["perdidos_c"]:
+                p = leer_perfil(pid)
+                if p and (p.get("modpack") or {}).get("rol") == "creador":
+                    messagebox.showwarning(
+                        "Modpack eliminado", f"El modpack «{p['modpack'].get('nombre', '')}» de tu perfil «{p['nombre']}» ya no "
+                        "existe en el servidor (los modpacks se eliminan solos si el creador pasa 90 días sin abrir el "
+                        "launcher).\n\nPodés crear uno nuevo desde «Gestión de mods → Crear modpack»; los usuarios "
+                        "tendrán que conectarse con el código nuevo.", parent=ventana)
+                    actualizar_perfil(pid, modpack=None)
+                    refrescar_lista(seleccion=pid)
+            if r["pend"]:
+                estado["aviso_mp"] = (f"Hay cambios en el modpack del perfil «{r['pend'][0]}»: se actualiza solo al jugar."
+                                      if len(r["pend"]) == 1 else
+                                      f"Hay cambios en los modpacks de {len(r['pend'])} perfiles: se actualizan solos al jugar.")
+                if not estado["inst"]:
+                    estado["aviso"] = estado["aviso_mp"]
+                    cambiar_texto(linea, estado["aviso"])
+        sondear()
+
+    def dialogo_modpack(pid):
+        """El modpack del perfil: su código y las acciones del creador / del usuario conectado."""
+        p = leer_perfil(pid)
+        mp = (p or {}).get("modpack") or {}
+        if not p or mp.get("rol") not in ("creador", "usuario"):
+            return
+        creador = mp["rol"] == "creador"
+        previos = dict(atajos)
+        panel, x0, y0, _t = nuevo_panel(560, 340)
+        panel.create_text(x0 + 24, y0 + 32, text="MI MODPACK" if creador else "MODPACK CONECTADO", anchor="w",
+                          font=("Segoe UI", 14, "bold"), fill="white")
+        panel.create_text(x0 + 24, y0 + 58, text=f"«{mp.get('nombre', '')}»  ·  Perfil «{p['nombre']}»", anchor="w",
+                          font=("Segoe UI", 9), fill=C_GRIS)
+        panel.create_text(x0 + 24, y0 + 92, text="CÓDIGO", anchor="w", font=("Segoe UI", 8, "bold"), fill=C_GRIS)
+        panel.create_text(x0 + 24, y0 + 122, text=mp["codigo"], anchor="w", font=("Consolas", 24, "bold"), fill=C_VERDE)
+        panel.create_text(x0 + 24, y0 + 158, anchor="nw", width=512, font=("Segoe UI", 9), fill=C_GRIS,
+                          text=("Pasale este código a quienes quieras: lo usan en «Utilizar modpack». Cuando agregues, "
+                                "actualices o quites mods, publicá los cambios y a ellos les llegan solos antes de jugar."
+                                if creador else
+                                "Antes de jugar este perfil se comprueba si el creador cambió algo y se descargan o quitan "
+                                "los mods que correspondan. Tus mods propios no se tocan."))
+        lbl = tk.Label(panel, text="", font=("Segoe UI", 9, "bold"), bg="#142016", fg=C_VERDE, anchor="w")
+        colocar(lbl, x0, y0, 24, 214, 512, 18)
+
+        def copiar():
+            ventana.clipboard_clear()
+            ventana.clipboard_append(mp["codigo"])
+            lbl.configure(text="¡Código copiado!")
+
+        def volver():
+            atajos.update(previos)
+            panel.destroy()
+
+        def publicar():
+            cerrar_paneles()
+            consultar_cambios(pid, lambda c: _tras_consulta(c))
+
+            def _tras_consulta(c):
+                if c is None:
+                    return
+                if not hay_cambios(c):
+                    messagebox.showinfo("Modpack", "No hay cambios sin publicar: el modpack está al día.", parent=ventana)
+                    return
+                if messagebox.askyesno("Publicar cambios", "Estos cambios todavía no están publicados:\n\n"
+                                       f"{texto_cambios(c)}\n\n¿Publicarlos para los usuarios conectados?", parent=ventana):
+                    publicar_ui(pid, luego=lambda r: dialogo_modpack(pid) if r else None)
+
+        def dejar_de_compartir():
+            if not messagebox.askyesno(
+                    "Dejar de compartir", "¿Eliminar el modpack y su código?\n\nQuienes están conectados conservan los mods que "
+                    "ya tienen, pero dejan de recibir cambios.\nNo se puede deshacer.", icon="warning", default="no",
+                    parent=ventana):
+                return
+            lbl.configure(text="Eliminando…", fg=C_GRIS)
+            r = {}
+
+            def hilo():
+                try:
+                    api_modpack("DELETE", f"/pack/{mp['codigo']}", clave=desproteger(mp["clave"]))
+                except ErrorModpack as e:
+                    if e.http != 404:
+                        r["err"] = e
+                r["fin"] = True
+            threading.Thread(target=hilo, daemon=True).start()
+
+            def esperar():
+                if not panel.winfo_exists():
+                    return
+                if not r.get("fin"):
+                    panel.after(100, esperar)
+                    return
+                if "err" in r:
+                    lbl.configure(text="")
+                    messagebox.showerror("Modpack", msg_error(r["err"]), parent=ventana)
+                    return
+                actualizar_perfil(pid, modpack=None)
+                refrescar_lista(seleccion=pid)
+                cerrar_paneles()
+                messagebox.showinfo("Modpack", "El modpack se eliminó.", parent=ventana)
+            esperar()
+
+        def desconectar():
+            if not messagebox.askyesno(
+                    "Desconectar", "¿Desconectar este perfil del modpack?\n\nLos mods que ya están en la carpeta se quedan "
+                    "tal cual; solo dejan de actualizarse solos.", parent=ventana):
+                return
+            actualizar_perfil(pid, modpack=None)
+            refrescar_lista(seleccion=pid)
+            cerrar_paneles()
+
+        def buscar():
+            cerrar_paneles()
+            sincronizar_ui(pid, None, forzar=True, manual=True)
+
+        acciones = ((("Copiar código", copiar, "#2a3d2a", "#3a5a3a"), ("Publicar cambios", publicar, C_VERDE, C_VERDE_H),
+                     ("Dejar de compartir", dejar_de_compartir, "#6e2a2a", "#8e3a3a")) if creador else
+                    (("Copiar código", copiar, "#2a3d2a", "#3a5a3a"), ("Buscar actualizaciones", buscar, C_VERDE, C_VERDE_H),
+                     ("Desconectar", desconectar, "#6e2a2a", "#8e3a3a")))
+        for i, (t, cmd, col, colh) in enumerate(acciones):
+            colocar(boton(panel, t, col, colh, ("Segoe UI", 10, "bold" if col == C_VERDE else "normal"), cmd,
+                          fg="#0c1a0c" if col == C_VERDE else "white"), x0, y0, 24 + i * 176, 246, 160, 34)
+        colocar(boton(panel, "←  Volver", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver), x0, y0, 24, 294, 130, 32)
+        atajos["enter"], atajos["esc"] = None, volver
+
+    def dialogo_crear_modpack(pid):
+        p = leer_perfil(pid)
+        previos = dict(atajos)
+        panel, x0, y0, _t = nuevo_panel(560, 330)
+        panel.create_text(x0 + 24, y0 + 32, text="CREAR MODPACK", anchor="w", font=("Segoe UI", 14, "bold"), fill="white")
+        panel.create_text(x0 + 24, y0 + 56, text=f"Perfil «{p['nombre']}»  ·  Minecraft {p['version']}", anchor="w",
+                          font=("Segoe UI", 9), fill=C_GRIS)
+        panel.create_text(x0 + 24, y0 + 84, anchor="nw", width=512, font=("Segoe UI", 9), fill=C_GRIS,
+                          text="Se identifican los mods activos de este perfil y se publica la lista con un código único. "
+                               "Quienes usen ese código reciben los mismos mods y, cuando vos los cambies, se actualizan "
+                               "solos. Los mods que no se puedan encontrar en Modrinth no se incluyen (te aviso cuáles).")
+        panel.create_text(x0 + 24, y0 + 162, text="NOMBRE DEL MODPACK", anchor="w", font=("Segoe UI", 8, "bold"), fill=C_GRIS)
+        var = tk.StringVar(value=p["nombre"])
+        entrada = tk.Entry(panel, textvariable=var, font=("Segoe UI", 12), bg=C_CAMPO, fg="white", insertbackground="white",
+                           relief="flat", highlightthickness=1, highlightbackground=C_BORDE, highlightcolor=C_VERDE)
+        colocar(entrada, x0, y0, 24, 178, 512, 32)
+        lbl = tk.Label(panel, text="", font=("Segoe UI", 9), bg="#142016", fg="#e07a7a", anchor="w", justify="left",
+                       wraplength=512)
+        colocar(lbl, x0, y0, 24, 220, 512, 34)
+
+        def volver():
+            atajos.update(previos)
+            panel.destroy()
+
+        def crear():
+            nombre = " ".join(var.get().split())
+            if not nombre:
+                lbl.configure(text="Escribí un nombre para el modpack.")
+                return
+            if not URL_MODPACK_API:
+                lbl.configure(text="El servidor de modpacks todavía no está configurado (URL_MODPACK_API).")
+                return
+            if not any(m["activo"] for m in listar_mods(carpeta_mods(p), cache_mods)):
+                lbl.configure(text="Este perfil no tiene mods activos. Agregá mods desde «Administrar mods».")
+                return
+            cerrar_paneles()
+            publicar_ui(pid, nuevo=True, nombre=nombre, luego=lambda r: dialogo_modpack(pid) if r else None)
+
+        colocar(boton(panel, "CREAR MODPACK", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), crear, fg="#0c1a0c"),
+                x0, y0, 24, 270, 240, 38)
+        colocar(boton(panel, "←  Volver", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver), x0, y0, 280, 270, 130, 38)
+        atajos["enter"], atajos["esc"] = crear, volver
+        entrada.focus_set()
+        entrada.icursor("end")
+
+    def dialogo_usar_modpack(pid):
+        p = leer_perfil(pid)
+        previos = dict(atajos)
+        panel, x0, y0, _t = nuevo_panel(560, 330)
+        panel.create_text(x0 + 24, y0 + 32, text="UTILIZAR MODPACK", anchor="w", font=("Segoe UI", 14, "bold"), fill="white")
+        panel.create_text(x0 + 24, y0 + 56, text=f"Perfil «{p['nombre']}»", anchor="w", font=("Segoe UI", 9), fill=C_GRIS)
+        panel.create_text(x0 + 24, y0 + 84, anchor="nw", width=512, font=("Segoe UI", 9), fill=C_GRIS,
+                          text="Pegá el código que te pasó el creador del modpack. Este perfil recibe sus mods y se "
+                               "mantiene al día solo: antes de jugar se descargan o quitan los que correspondan.")
+        panel.create_text(x0 + 24, y0 + 150, text="CÓDIGO DEL MODPACK", anchor="w", font=("Segoe UI", 8, "bold"), fill=C_GRIS)
+        var = tk.StringVar()
+        entrada = tk.Entry(panel, textvariable=var, font=("Consolas", 16, "bold"), bg=C_CAMPO, fg=C_VERDE,
+                           insertbackground="white", relief="flat", highlightthickness=1, highlightbackground=C_BORDE,
+                           highlightcolor=C_VERDE)
+        colocar(entrada, x0, y0, 24, 166, 512, 40)
+        lbl = tk.Label(panel, text="Tiene la forma PIPO-XXXX-XXXX.", font=("Segoe UI", 9), bg="#142016", fg="#7d8f7d",
+                       anchor="w", justify="left", wraplength=512)
+        colocar(lbl, x0, y0, 24, 214, 512, 34)
+        ocupado = [False]
+
+        def volver():
+            atajos.update(previos)
+            panel.destroy()
+
+        def conectar():
+            if ocupado[0]:
+                return
+            codigo = normalizar_codigo(var.get())
+            if not codigo:
+                lbl.configure(text="El código no es válido. Tiene la forma PIPO-XXXX-XXXX.", fg="#e07a7a")
+                return
+            if not URL_MODPACK_API:
+                lbl.configure(text="El servidor de modpacks todavía no está configurado (URL_MODPACK_API).", fg="#e07a7a")
+                return
+            ocupado[0] = True
+            lbl.configure(text="Buscando el modpack…", fg=C_GRIS)
+            r = {}
+
+            def hilo():
+                try:
+                    r["m"] = validar_manifiesto(api_modpack("GET", f"/pack/{codigo}").get("manifiesto"))
+                except ErrorModpack as e:
+                    r["err"] = e
+                except Exception as e:
+                    r["err"] = ErrorModpack(f"Ocurrió un error: {e}")
+                r["fin"] = True
+            threading.Thread(target=hilo, daemon=True).start()
+
+            def esperar():
+                if not panel.winfo_exists():
+                    return
+                if not r.get("fin"):
+                    panel.after(100, esperar)
+                    return
+                ocupado[0] = False
+                if "err" in r:
+                    lbl.configure(text=str(r["err"]), fg="#e07a7a")
+                    return
+                lbl.configure(text="")
+                confirmar(codigo, r["m"])
+            esperar()
+
+        def confirmar(codigo, m):
+            l = m["loader"]
+            lineas = [f"Modpack «{m['nombre']}»",
+                      f"Minecraft {l['mc'] if l else m['version']}" + (f"  ·  {l['tipo'].capitalize()}" if l else ""),
+                      f"{len(m['mods'])} mods" + (f"  ·  {len(m['omitidos'])} no disponibles" if m["omitidos"] else ""), "",
+                      "Al conectarte:",
+                      "  •  Se descargan los mods del modpack en la carpeta de mods de este perfil.",
+                      "  •  Tus mods propios no se tocan. Los que ya tengas y estén en el modpack pasan a ser "
+                      "administrados por él.",
+                      "  •  Cuando el creador cambie algo, se actualiza solo antes de jugar."]
+            if m["version"] != p["version"]:
+                lineas.append(f"  •  Este perfil cambia a la versión {m['version']}.")
+            if not messagebox.askyesno("Utilizar modpack", "\n".join(lineas) + "\n\n¿Conectar este perfil?", parent=ventana):
+                return
+            actualizar_perfil(pid, modpack={"rol": "usuario", "codigo": codigo, "nombre": m["nombre"], "rev": 0,
+                                            "archivos": {}})
+            cerrar_paneles()
+            sincronizar_ui(pid, None, forzar=True, manual=True)
+
+        def pegar(_e=None):
+            try:
+                var.set(ventana.clipboard_get().strip())
+            except tk.TclError:
+                pass
+        colocar(boton(panel, "CONECTAR", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), conectar, fg="#0c1a0c"),
+                x0, y0, 24, 262, 160, 38)
+        colocar(boton(panel, "Pegar", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), pegar), x0, y0, 196, 262, 90, 38)
+        colocar(boton(panel, "←  Volver", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver), x0, y0, 298, 262, 130, 38)
+        atajos["enter"], atajos["esc"] = conectar, volver
         entrada.focus_set()
 
     # ----- cuenta Microsoft -----
@@ -2682,8 +4314,8 @@ def main():
         m = (salida.get("res") or {}).get("manifiesto")
         refrescar_lista(m, seleccion)
         if m:
-            estado["aviso"] = ""
-            cambiar_texto(linea, "")
+            estado["aviso"] = estado["aviso_mp"]
+            cambiar_texto(linea, estado["aviso"])
 
     # ----- descargar una versión (y lo que le falte) y ejecutarla -----
     def descargar_y_lanzar():
@@ -2701,11 +4333,21 @@ def main():
         guardar_config(cfg)
 
         def fin(salida):
+            # Forge a veces nombra la carpeta distinto a lo que mostraba la lista: el perfil pasa a usar el id real
+            real = (salida.get("res") or {}).get("id_final")
+            if real and real != vid:
+                try:
+                    actualizar_perfil(perfil["id"], version=real)
+                    cfg["version"] = real
+                    guardar_config(cfg)
+                except OSError:
+                    pass
             aplicar_resultado(salida, perfil["id"])
             if problema(salida, descargar_y_lanzar):
                 return
             lanzar(reparado=True)
-        correr_trabajo(lambda inst: inst.ejecutar(vids=[vid], estricto=True), fin)
+        # Con un cargador de mods sin instalar (Forge/Fabric de la lista en línea) primero se instala el cargador
+        correr_trabajo(lambda inst: inst.instalar_version(vid, perfil.get("loader")), fin)
 
     # ----- lanzar -----
     def lanzar(reparado=False):
@@ -2975,10 +4617,10 @@ def main():
                 ventana.after(150, sondear)
                 return
             if r["m"]:
-                estado["aviso"] = ""
+                estado["aviso"] = estado["aviso_mp"]
                 if not estado["inst"]:
                     refrescar_lista(r["m"])
-                    cambiar_texto(linea, "")
+                    cambiar_texto(linea, estado["aviso"])
                 else:
                     estado["manifiesto"] = r["m"]
             else:
@@ -3227,6 +4869,7 @@ def main():
         """Lo que antes corría al abrir: ahora va DESPUÉS de revisar (y, si corresponde, ofrecer) la actualización."""
         mostrar_cuenta()
         refrescar_lista()
+        revisar_modpacks_al_abrir()
         if not cfg["instalado"] or not cfg["java_local"]:  # 2º caso: instalaciones sin revisar el Java de la PC
             ventana.after(300, preparar)
         else:
