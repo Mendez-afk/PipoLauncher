@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog
 import subprocess
 import re
 import os
@@ -20,6 +20,9 @@ import urllib.parse
 import io
 import base64
 import shlex
+import socket
+import struct
+import atexit
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image, ImageTk
@@ -52,6 +55,39 @@ ruta_config = os.path.join(carpeta_pipolauncher, "config.json")
 ruta_args_viejo = os.path.join(carpeta_pipolauncher, "args.txt")   # solo para migrar datos
 ruta_args = os.path.join(carpeta_pipolauncher, "launch_args.txt")  # solo si el comando es larguísimo
 carpeta_logs = os.path.join(carpeta_pipolauncher, "logs")
+
+# ----- registro de errores que antes se ignoraban -----
+_anotados = {}
+
+def anotar_error(contexto, e=None):
+    """Deja constancia en logs\\launcher.log de un error que el launcher decide ignorar (no corta nada). Nunca falla;
+    un mismo error repetido se anota hasta 3 veces por sesión para no llenar el archivo."""
+    try:
+        if isinstance(e, FileNotFoundError):   # que falte un archivo opcional es normal, no un fallo
+            return
+        tipo = type(e).__name__ if e is not None else "-"
+        clave = (contexto, tipo, str(e)[:120])
+        n = _anotados.get(clave, 0) + 1
+        _anotados[clave] = n
+        if n > 3:
+            return
+        os.makedirs(carpeta_logs, exist_ok=True)
+        ruta = os.path.join(carpeta_logs, "launcher.log")
+        try:
+            if os.path.getsize(ruta) > 1_000_000:
+                os.replace(ruta, ruta + ".1")
+        except OSError:
+            pass
+        tb = ""
+        if e is not None and e.__traceback__ is not None:
+            tb = " | " + " <- ".join(f"{os.path.basename(f.filename)}:{f.lineno}"
+                                     for f in reversed(traceback.extract_tb(e.__traceback__)[-3:]))
+        with open(ruta, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {contexto}: {tipo}: {str(e)[:300]}{tb}"
+                    f"{' (se anotan 3 como máximo)' if n == 3 else ''}\n")
+    except Exception:
+        pass
+
 ruta_latest = os.path.join(carpeta_logs, "latest.log")
 ruta_manifiesto = os.path.join(carpeta_pipolauncher, "version_manifest.json")  # copia local para uso sin internet
 ruta_profiles = os.path.join(carpeta_minecraft, "launcher_profiles.json")      # lo exigen Forge, Fabric, NeoForge...
@@ -80,13 +116,15 @@ URL_FABRIC_META = "https://meta.fabricmc.net/v2"
 # Servidor de modpacks (Cloudflare Worker): pegá acá la dirección que te da Cloudflare, sin la barra final.
 # Vacío = los modpacks por código quedan desactivados.
 URL_MODPACK_API = "https://pipo-modpacks.thmc41.workers.dev"
+DISCORD_APP_ID = "1586564302230266020"   # aplicación de Discord (discord.com/developers) de PipoLauncher
+DISCORD_IMAGEN = "head"                  # clave de la imagen subida en Rich Presence > Art Assets
 URL_MODRINTH = "https://api.modrinth.com/v2"
 HOSTS_MODS = ("cdn.modrinth.com",)   # los mods de un modpack solo se descargan desde acá
 
 # Actualizaciones del propio launcher (GitHub Releases).
 # IMPORTANTE: subí VERSION en cada release, antes de compilar el .exe, y que coincida con el tag de la release
 # (ej. VERSION = "1.1.0"  ->  tag "v1.1.0"). Si no coinciden, el launcher se ofrecería actualizar a sí mismo en bucle.
-VERSION = "1.1.7"
+VERSION = "0.1.1.8"
 GITHUB_REPO = "Mendez-afk/PipoLauncher"
 ASSET_EXE = "PipoLauncher.exe"   # nombre del .exe que se sube como archivo de la release
 # Se lee la LISTA de releases (no /releases/latest, que ignora las pre-releases) y se toma la de versión más alta
@@ -105,19 +143,19 @@ JAVA_PRECARGADOS = tuple(JAVA_MAYOR)
 # Lista de versiones: solo las releases normales del manifiesto de Mojang (sin snapshots, betas ni alphas).
 # Las que no están instaladas se muestran con este prefijo.
 PREFIJO_NO_INSTALADA = "[+] "
-TIPOS_VANILLA = ("release",)
 
 # ---------------------------------------------------------------------------
 # CONFIGURACIÓN (usuario, RAM, última versión elegida, logs)
 # ---------------------------------------------------------------------------
 def cargar_config():
     cfg = {"usuario": "Invitado", "ram": 4, "version": "", "logs": True, "instalado": False, "java_local": False,
-           "perfiles": True, "perfil": "", "perfiles_migrado": False}
+           "perfiles": True, "perfil": "", "perfiles_migrado": False, "discord": True}
     if os.path.exists(ruta_config):
         try:
             with open(ruta_config, "r", encoding="utf-8") as f:
                 cfg.update(json.load(f))
-        except Exception:
+        except Exception as _err:
+            anotar_error("cargar_config", _err)
             pass
     elif os.path.exists(ruta_args_viejo):  # migración desde el args.txt anterior
         try:
@@ -128,7 +166,8 @@ def cargar_config():
                 m = re.search(patron, txt)
                 if m:
                     cfg[clave] = m.group(1)
-        except Exception:
+        except Exception as _err:
+            anotar_error("cargar_config", _err)
             pass
     cfg.pop("uuid", None)  # el UUID ya no se guarda: se calcula del nick en cada lanzamiento
     try:
@@ -136,6 +175,7 @@ def cargar_config():
     except (TypeError, ValueError):
         cfg["ram"] = 4
     cfg["logs"] = bool(cfg.get("logs", True))
+    cfg["discord"] = bool(cfg.get("discord", True))
     cfg["instalado"] = bool(cfg.get("instalado", False))
     cfg["java_local"] = bool(cfg.get("java_local", False))
     cfg["perfiles"] = bool(cfg.get("perfiles", True))
@@ -160,6 +200,95 @@ MS_BASE = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
 MS_SCOPE = "XboxLive.signin offline_access"
 ruta_cuentas = os.path.join(carpeta_pipolauncher, "accounts.json")
 _UA = {"User-Agent": f"PipoLauncher/{VERSION}", "Accept": "application/json"}
+
+# ---------------------------------------------------------------------------
+# RED: todas las consultas y descargas pasan por acá (certificados, User-Agent, reintentos, errores legibles)
+# ---------------------------------------------------------------------------
+UA_LAUNCHER = f"PipoLauncher/{VERSION}"
+UA_MODRINTH = f"PipoLauncher/{VERSION} ({URL_INFO})"   # Modrinth pide identificar la aplicación y dónde contactarla
+
+def _error_certificado(e):
+    return isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) or isinstance(e, ssl.SSLCertVerificationError)
+
+def abrir_seguro(req, timeout, sin_verificar_ok=False):
+    """urlopen que tolera PCs de Windows a las que les falta un certificado raíz (error CERTIFICATE_VERIFY_FAILED, que
+    pasa con algunos sitios como cdn.modrinth.com). Orden: 1) certificados de Windows; 2) los de certifi (si está
+    incluido en el .exe); 3) solo si 'sin_verificar_ok' (descargas de mods, cuyo contenido se verifica por SHA1 contra
+    la lista del modpack y cuyo sitio está en la lista permitida), sin verificar el certificado."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not _error_certificado(e):
+            raise
+        primero = e
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not _error_certificado(e):
+            raise
+    except ImportError as _err:
+        anotar_error("abrir_seguro", _err)
+        pass
+    if sin_verificar_ok:
+        return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+    raise primero
+
+def http_get(url, timeout=20, intentos=1, cancelar=None, tope=None, accept="*/*", log=None):
+    """GET que devuelve los bytes de la respuesta. Reintenta 'intentos' veces; si falla, lanza el último error
+    (URLError / OSError). 'cancelar' es una función que dice si hay que abandonar (lanza Cancelado)."""
+    ultimo = None
+    for i in range(intentos):
+        if cancelar and cancelar():
+            raise Cancelado()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA_LAUNCHER, "Accept": accept})
+            with abrir_seguro(req, timeout) as r:
+                return r.read(tope) if tope else r.read()
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            ultimo = e
+            if log:
+                log(f"Fallo al leer {url}: {e} (intento {i + 1})")
+            if i < intentos - 1:
+                time.sleep(1)
+    raise ultimo
+
+def explicar_error(e):
+    """Traduce un error técnico (red, certificados, HTTP, archivos, disco) a una frase que el jugador entienda.
+    Lo que no se reconoce se devuelve tal cual (acortado)."""
+    t = str(getattr(e, "reason", None) or e)
+    bajo = t.lower()
+    m = re.search(r"http error (\d{3})", bajo)
+    codigo = int(m.group(1)) if m else (getattr(e, "code", None) if isinstance(getattr(e, "code", None), int) else getattr(e, "http", None))
+    if _error_certificado(e) or "certificate verify failed" in bajo or "certificate_verify_failed" in bajo:
+        return ("Tu PC no reconoce el certificado de seguridad del sitio (pasa con algunos Windows sin actualizar). "
+                "Probá ejecutar Windows Update y reintentá.")
+    if codigo in (401, 403):
+        return f"El sitio rechazó la descarga (error {codigo}). Puede ser un bloqueo temporal de tu red o de un antivirus."
+    if codigo in (404, 410):
+        return f"El archivo ya no está disponible en el servidor (error {codigo})."
+    if codigo == 429:
+        return "Hay demasiadas solicitudes seguidas (error 429). Esperá unos minutos y reintentá."
+    if isinstance(codigo, int) and codigo >= 500:
+        return f"El servidor tiene problemas en este momento (error {codigo}). Probá de nuevo más tarde."
+    if "sha1 no coincide" in bajo or "sha256 no coincide" in bajo:
+        return "El archivo llegó dañado o distinto del esperado. Se vuelve a intentar la próxima vez."
+    if any(x in bajo for x in ("permission denied", "access is denied", "winerror 5]", "winerror 32]", "another process",
+                               "acceso denegado")):
+        return ("Windows o un antivirus bloqueó el archivo. Cerrá Minecraft y probá de nuevo; si sigue, agregá una "
+                "excepción para PipoLauncher en el antivirus.")
+    if any(x in bajo for x in ("no space left", "errno 28", "winerror 112", "disk full")):
+        return "No hay espacio libre en el disco."
+    if any(x in bajo for x in ("timed out", "timeout")):
+        return "La conexión tardó demasiado en responder. Revisá tu internet y reintentá."
+    if any(x in bajo for x in ("getaddrinfo", "name or service not known", "nodename nor servname", "name resolution",
+                               "network is unreachable", "no route to host", "connection refused", "connection reset",
+                               "connection aborted", "remote end closed", "winerror 10060", "winerror 10061")):
+        return "No se pudo conectar con el sitio. Revisá tu internet (o si un firewall o antivirus bloquea al launcher)."
+    return t[:160]
+
+
 _XSTS_ERRORES = {
     2148916233: "Esa cuenta Microsoft no tiene perfil de Xbox (crealo en xbox.com e intentá de nuevo).",
     2148916235: "Xbox Live no está disponible en el país de esa cuenta.",
@@ -190,7 +319,7 @@ def _http_json(url, datos=None, como_json=False, token=None, timeout=30):
     ultimo = None
     for i in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with abrir_seguro(req, timeout) as r:
                 return r.status, json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             try:
@@ -202,7 +331,7 @@ def _http_json(url, datos=None, como_json=False, token=None, timeout=30):
             if i < 2:
                 time.sleep(2)
     host = urllib.parse.urlsplit(url).hostname
-    raise ErrorMicrosoft(f"No hay conexión con {host} ({getattr(ultimo, 'reason', ultimo)}). Revisá tu internet.")
+    raise ErrorMicrosoft(f"No se pudo conectar con {host}. {explicar_error(ultimo)}")
 
 def ms_pedir_codigo():
     est, d = _http_json(MS_BASE + "/devicecode", {"client_id": MS_CLIENT_ID, "scope": MS_SCOPE})
@@ -279,11 +408,12 @@ def xbox_perfil(token_xbl):
         req = urllib.request.Request(
             "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayPicRaw",
             headers={**_UA, "Authorization": f"XBL3.0 x={uhs};{xs['Token']}", "x-xbl-contract-version": "2"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with abrir_seguro(req, 20) as r:
             ajustes = json.loads(r.read() or b"{}")["profileUsers"][0]["settings"]
         val = {a.get("id"): a.get("value") for a in ajustes}
         return (val.get("Gamertag") or None), (val.get("GameDisplayPicRaw") or None)
-    except Exception:
+    except Exception as _err:
+        anotar_error("xbox_perfil", _err)
         return None, None
 
 # ----- almacenamiento cifrado (DPAPI: solo esta cuenta de Windows puede descifrarlo) -----
@@ -326,7 +456,8 @@ def leer_cuenta():
     try:
         return {"nombre": c.get("nombre") or "Jugador", "uuid": c["uuid"], "skin": c.get("skin"),
                 "gamertag": c.get("gamertag"), "foto": c.get("foto"), "refresh": desproteger(c["refresh"])}
-    except Exception:
+    except Exception as _err:
+        anotar_error("leer_cuenta", _err)
         return None  # archivo de otra PC/usuario o dañado: toca iniciar sesión de nuevo
 
 def guardar_cuenta(nombre, uuid_, skin, refresh, gamertag=None, foto=None):
@@ -339,13 +470,15 @@ def borrar_cuenta():
     for ruta in (ruta_cuentas,):
         try:
             os.remove(ruta)
-        except OSError:
+        except OSError as _err:
+            anotar_error("borrar_cuenta", _err)
             pass
     try:
         for f in os.listdir(carpeta_pipolauncher):
             if f.startswith("cara_") and f.endswith(".png"):
                 os.remove(os.path.join(carpeta_pipolauncher, f))
-    except OSError:
+    except OSError as _err:
+        anotar_error("borrar_cuenta", _err)
         pass
 
 def completar_sesion(tokens_ms):
@@ -378,9 +511,7 @@ def ruta_cara(c):
     return os.path.join(carpeta_pipolauncher, f"cara_{re.sub('[^0-9a-fA-F]', '', c['uuid'])}_{h}.png")
 
 def _bajar_imagen(url, tope=3_000_000):
-    req = urllib.request.Request(url, headers=_UA)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return Image.open(io.BytesIO(r.read(tope))).convert("RGBA")
+    return Image.open(io.BytesIO(http_get(url, 15, tope=tope))).convert("RGBA")
 
 def descargar_cara(c):
     """Foto de la cuenta (64x64): la de Xbox y, si no hay o falla, la cara de la skin de Minecraft.
@@ -414,7 +545,8 @@ def descargar_cara(c):
                 os.remove(os.path.join(carpeta_pipolauncher, f))
         img.save(destino)
         return destino
-    except OSError:
+    except OSError as _err:
+        anotar_error("descargar_cara", _err)
         return None
 
 def ocultar_secretos(texto, *secretos):
@@ -452,7 +584,8 @@ def leer_json_dict(ruta):
         with open(ruta, "r", encoding="utf-8") as f:
             d = json.load(f)
         return d if isinstance(d, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError) as _err:
+        anotar_error("leer_json_dict", _err)
         return None
 
 def guardar_json_atomico(ruta, datos):
@@ -471,7 +604,8 @@ def tam_bytes(ruta, tope=None):
         for a in archivos:
             try:
                 total += os.path.getsize(os.path.join(base, a))
-            except OSError:
+            except OSError as _err:
+                anotar_error("tam_bytes", _err)
                 pass
             if tope and total > tope:
                 return total
@@ -492,7 +626,8 @@ def copiar_seguro(origen, destino):
         elif os.path.exists(destino):
             try:
                 os.remove(destino)
-            except OSError:
+            except OSError as _err:
+                anotar_error("copiar_seguro", _err)
                 pass
         return False
 
@@ -517,7 +652,8 @@ def mundos_existentes():
     try:
         if not os.listdir(ruta):
             return None
-    except OSError:
+    except OSError as _err:
+        anotar_error("mundos_existentes", _err)
         return None
     return ruta, tam_bytes(ruta) / 1048576
 
@@ -527,7 +663,8 @@ def es_version_legacy(vid):
     try:
         data = cargar_version(vid)
         return ((data.get("assetIndex") or {}).get("id") or data.get("assets")) == "pre-1.6"
-    except Exception:
+    except Exception as _err:
+        anotar_error("es_version_legacy", _err)
         return False
 
 def leer_perfil(pid):
@@ -545,7 +682,8 @@ def listar_perfiles():
     """Perfiles existentes, ordenados por nombre."""
     try:
         carpetas = os.listdir(carpeta_perfiles)
-    except OSError:
+    except OSError as _err:
+        anotar_error("listar_perfiles", _err)
         return []
     res = [p for p in (leer_perfil(c) for c in carpetas) if p]
     res.sort(key=lambda p: (p["nombre"].lower(), p["id"]))
@@ -591,7 +729,8 @@ def migrar_perfiles_antiguos(cfg):
         d.update({"schema": PERFIL_SCHEMA, "nombre": d["version"], "args": "", "preparado": True})
         try:
             guardar_json_atomico(os.path.join(carpeta_perfiles, c, "profile.json"), d)
-        except OSError:
+        except OSError as _err:
+            anotar_error("migrar_perfiles_antiguos", _err)
             pass
     if not cfg.get("perfiles_migrado"):
         cfg["perfiles_migrado"] = True
@@ -600,7 +739,8 @@ def migrar_perfiles_antiguos(cfg):
             try:
                 p = crear_perfil(v, v)
                 cfg["perfil"] = p["id"]
-            except OSError:
+            except OSError as _err:
+                anotar_error("migrar_perfiles_antiguos", _err)
                 pass
         guardar_config(cfg)
 
@@ -688,6 +828,50 @@ def carpeta_mods(perfil):
     base = carpeta_minecraft if es_version_legacy(perfil["version"]) else os.path.join(ruta_perfil(perfil["id"]), "game")
     return os.path.join(base, "mods")
 
+class _Mensajes:
+    """Misma interfaz que tkinter.messagebox, pero los mensajes se muestran dentro de la ventana del launcher
+    (main() lo instala en la variable global 'messagebox'). Se aceptan y ignoran parent= e icon=."""
+    def __init__(self, f):
+        self._f = f
+
+    def showinfo(self, title=None, message=None, **kw):
+        self._f(title, message, [("Aceptar", True)], "info", 0, True)
+        return "ok"
+
+    def showwarning(self, title=None, message=None, **kw):
+        self._f(title, message, [("Aceptar", True)], "warning", 0, True)
+        return "ok"
+
+    def showerror(self, title=None, message=None, **kw):
+        self._f(title, message, [("Aceptar", True)], "error", 0, True)
+        return "ok"
+
+    def askyesno(self, title=None, message=None, **kw):
+        return bool(self._f(title, message, [("Sí", True), ("No", False)], "question",
+                            1 if kw.get("default") == "no" else 0, False))
+
+    def askyesnocancel(self, title=None, message=None, **kw):
+        return self._f(title, message, [("Sí", True), ("No", False), ("Cancelar", None)], "question",
+                       {"no": 1, "cancel": 2}.get(kw.get("default"), 0), None)
+
+    def askretrycancel(self, title=None, message=None, **kw):
+        return bool(self._f(title, message, [("Reintentar", True), ("Cancelar", False)], "warning", 0, False))
+
+
+messagebox = None   # lo define main() con la versión en pantalla
+
+
+def fmt_tiempo(seg):
+    """Tiempo restante legible: 'falta 25 s', 'faltan 3 min 10 s'."""
+    seg = int(round(seg))
+    if seg < 5:
+        return "casi listo"
+    if seg < 60:
+        return f"faltan {seg} s"
+    if seg < 3600:
+        return f"faltan {seg // 60} min {seg % 60:02d} s"
+    return f"faltan {seg // 3600} h {(seg % 3600) // 60:02d} min"
+
 def fmt_tam(n):
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
 
@@ -695,7 +879,10 @@ def _leer_zip(z, nombre):
     try:
         with z.open(nombre) as f:
             return f.read(1_000_000).decode("utf-8", "replace").lstrip("\ufeff")
-    except Exception:
+    except KeyError:   # el archivo no está en el .jar: se prueban varios nombres posibles, es lo esperado
+        return None
+    except Exception as _err:
+        anotar_error("_leer_zip", _err)
         return None
 
 def _mod_de_toml(texto):
@@ -704,7 +891,8 @@ def _mod_de_toml(texto):
         import tomllib
         m = (tomllib.loads(texto).get("mods") or [{}])[0]
         return str(m.get("displayName") or ""), str(m.get("version") or ""), str(m.get("modId") or "")
-    except Exception:
+    except Exception as _err:
+        anotar_error("_mod_de_toml", _err)
         pass
 
     def campo(k):
@@ -744,7 +932,8 @@ def info_mod(ruta):
                 r = re.search(r"^Implementation-Version:\s*(\S+)", _leer_zip(z, "META-INF/MANIFEST.MF") or "", re.M)
                 version = r.group(1) if r else ""
             res.update(nombre=str(nombre or ident or base).strip() or base, version=version.strip(), id=str(ident or ""))
-    except Exception:
+    except Exception as _err:
+        anotar_error("info_mod", _err)
         pass
     return res
 
@@ -754,7 +943,8 @@ def listar_mods(carpeta, cache=None):
     cache = {} if cache is None else cache
     try:
         nombres = os.listdir(carpeta)
-    except OSError:
+    except OSError as _err:
+        anotar_error("listar_mods", _err)
         return []
     res = []
     for n in nombres:
@@ -763,7 +953,8 @@ def listar_mods(carpeta, cache=None):
         ruta = os.path.join(carpeta, n)
         try:
             st = os.stat(ruta)
-        except OSError:
+        except OSError as _err:
+            anotar_error("listar_mods", _err)
             continue
         if not os.path.isfile(ruta):
             continue
@@ -841,7 +1032,8 @@ def url_mod_valida(url):
     try:
         p = urllib.parse.urlparse(str(url))
         return p.scheme == "https" and (p.hostname or "").lower() in HOSTS_MODS
-    except ValueError:
+    except ValueError as _err:
+        anotar_error("url_mod_valida", _err)
         return False
 
 def validar_manifiesto(m):
@@ -875,39 +1067,13 @@ def validar_manifiesto(m):
     return {"v": 1, "nombre": str(m.get("nombre") or "Modpack")[:80], "version": version, "loader": loader,
             "mods": mods, "omitidos": omitidos}
 
-def _error_certificado(e):
-    return isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) or isinstance(e, ssl.SSLCertVerificationError)
-
-def abrir_seguro(req, timeout, sin_verificar_ok=False):
-    """urlopen que tolera PCs de Windows a las que les falta un certificado raíz (error CERTIFICATE_VERIFY_FAILED, que
-    pasa con algunos sitios como cdn.modrinth.com). Orden: 1) certificados de Windows; 2) los de certifi (si está
-    incluido en el .exe); 3) solo si 'sin_verificar_ok' (descargas de mods, cuyo contenido se verifica por SHA1 contra
-    la lista del modpack y cuyo sitio está en la lista permitida), sin verificar el certificado."""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except (urllib.error.URLError, ssl.SSLError) as e:
-        if not _error_certificado(e):
-            raise
-        primero = e
-    try:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-    except (urllib.error.URLError, ssl.SSLError) as e:
-        if not _error_certificado(e):
-            raise
-    except ImportError:
-        pass
-    if sin_verificar_ok:
-        return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
-    raise primero
-
 _cache_sha1 = {}   # (ruta, tamaño, fecha) -> sha1: los mods casi nunca cambian y hashear cientos de MB cuesta
 
 def sha1_archivo(ruta):
     try:
         st = os.stat(ruta)
-    except OSError:
+    except OSError as _err:
+        anotar_error("sha1_archivo", _err)
         return None
     clave = (ruta, st.st_size, st.st_mtime_ns)
     h = _cache_sha1.get(clave)
@@ -917,7 +1083,8 @@ def sha1_archivo(ruta):
             with open(ruta, "rb") as f:
                 for bloque in iter(lambda: f.read(1 << 20), b""):
                     h.update(bloque)
-        except OSError:
+        except OSError as _err:
+            anotar_error("sha1_archivo", _err)
             return None
         h = _cache_sha1[clave] = h.hexdigest()
     return h
@@ -927,7 +1094,7 @@ def api_modpack(metodo, ruta, datos=None, clave=None, timeout=25):
     if not URL_MODPACK_API:
         raise ErrorModpack("Todavía no está configurada la dirección del servidor de modpacks "
                            "(URL_MODPACK_API al principio de PipoLauncher.py).")
-    cab = {"User-Agent": f"PipoLauncher/{VERSION}", "Accept": "application/json"}
+    cab = {"User-Agent": UA_LAUNCHER, "Accept": "application/json"}
     cuerpo = None
     if datos is not None:
         cuerpo = json.dumps(datos).encode("utf-8")
@@ -955,7 +1122,7 @@ def modrinth_por_hashes(hashes, timeout=30):
     for i in range(0, len(hashes), 200):
         cuerpo = json.dumps({"hashes": hashes[i:i + 200], "algorithm": "sha1"}).encode("utf-8")
         req = urllib.request.Request(URL_MODRINTH + "/version_files", data=cuerpo, method="POST", headers={
-            "User-Agent": f"PipoLauncher/{VERSION} ({URL_INFO})", "Content-Type": "application/json",
+            "User-Agent": UA_MODRINTH, "Content-Type": "application/json",
             "Accept": "application/json"})
         try:
             with abrir_seguro(req, timeout) as r:
@@ -1042,7 +1209,8 @@ def lock_integro(carpeta, lock):
             try:
                 if os.path.getsize(ruta) == d.get("size"):
                     break
-            except OSError:
+            except OSError as _err:
+                anotar_error("lock_integro", _err)
                 pass
         else:
             return False
@@ -1082,12 +1250,10 @@ LOADERS_FILTRO = (("forge", "Forge"), ("fabric", "Fabric"))
 ORDEN_LOADERS = tuple(k for k, _n in LOADERS_FILTRO)
 
 def tipo_loader(vid):
-    """'optifine' | 'forge' | 'fabric' | 'otros' (NeoForge, Quilt) según el nombre de la versión; None si el
-    nombre no parece de un cargador de mods."""
+    """'forge' | 'fabric' | 'otros' (NeoForge, Quilt, OptiFine: no se ofrecen en la lista) según el nombre de la
+    versión; None si el nombre no parece de un cargador de mods."""
     n = str(vid).lower()
-    if "optifine" in n:
-        return "optifine"
-    if "neoforge" in n or "quilt" in n:
+    if "optifine" in n or "neoforge" in n or "quilt" in n:
         return "otros"
     if "forge" in n:
         return "forge"
@@ -1113,13 +1279,12 @@ def guardar_loaders_cache(d):
     try:
         os.makedirs(carpeta_pipolauncher, exist_ok=True)
         guardar_json_atomico(ruta_loaders, d)
-    except OSError:
+    except OSError as _err:
+        anotar_error("guardar_loaders_cache", _err)
         pass
 
 def _pedir(url, timeout):
-    req = urllib.request.Request(url, headers={"User-Agent": f"PipoLauncher/{VERSION}", "Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    return http_get(url, timeout)
 
 def parsear_forge_xml(xml_bytes):
     """maven-metadata.xml de Forge -> {versión de Minecraft: ['1.20.1-47.4.10', ...]} con lo más nuevo primero.
@@ -1145,7 +1310,8 @@ def pedir_loaders(previo=None, timeout=15):
         forge = parsear_forge_xml(_pedir(URL_FORGE_MAVEN + "/maven-metadata.xml", timeout))
         if forge:
             res["forge"], traido = forge, True
-    except Exception:
+    except Exception as _err:
+        anotar_error("pedir_loaders", _err)
         pass
     try:
         juegos = json.loads(_pedir(URL_FABRIC_META + "/versions/game", timeout).decode("utf-8"))
@@ -1154,7 +1320,8 @@ def pedir_loaders(previo=None, timeout=15):
         ids = [g["version"] for g in juegos if g.get("version")]
         if lv and ids:
             res["fabric"], traido = {"juegos": ids, "loader": lv}, True
-    except Exception:
+    except Exception as _err:
+        anotar_error("pedir_loaders", _err)
         pass
     if not traido:
         return None
@@ -1222,7 +1389,8 @@ def importar_mundos(juego):
             if not copiar_seguro(os.path.join(origen, nombre), os.path.join(destino, nombre)):
                 return False
         return True
-    except OSError:
+    except OSError as _err:
+        anotar_error("importar_mundos", _err)
         return False
 
 def uuid_offline(nombre):
@@ -1245,7 +1413,8 @@ def ram_total_gb():
         m.dwLength = ctypes.sizeof(MEM)
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
         return max(2, round(m.ullTotalPhys / 1024 ** 3))
-    except Exception:
+    except Exception as _err:
+        anotar_error("ram_total_gb", _err)
         return 16
 
 def ram_maxima_gb(total):
@@ -1273,14 +1442,16 @@ class Registro:
                 destino = os.path.join(carpeta_logs, f"{marca}_{n}.log")
                 n += 1
             os.replace(ruta_latest, destino)
-        except OSError:
+        except OSError as _err:
+            anotar_error("Registro._rotar", _err)
             pass  # si no se puede renombrar, latest.log simplemente se sobrescribe
 
     def escribir(self, texto):
         with self._lock:
             try:
                 self._f.write(texto)
-            except Exception:
+            except Exception as _err:
+                anotar_error("Registro.escribir", _err)
                 pass
 
     def info(self, msg, nivel="INFO"):
@@ -1290,7 +1461,8 @@ class Registro:
         with self._lock:
             try:
                 self._f.close()
-            except Exception:
+            except Exception as _err:
+                anotar_error("Registro.cerrar", _err)
                 pass
 
 # ---------------------------------------------------------------------------
@@ -1309,7 +1481,8 @@ def listar_versiones():
         try:
             with open(os.path.join(carpeta_versiones, nombre, nombre + ".json"), "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
+        except Exception as _err:
+            anotar_error("listar_versiones.leer", _err)
             return None
 
     items = []
@@ -1331,7 +1504,7 @@ def listar_versiones():
 # CONSTRUCCIÓN DEL COMANDO A PARTIR DEL .json DE LA VERSIÓN
 # ---------------------------------------------------------------------------
 def cargar_version(vid):
-    """Lee el json de la versión y lo fusiona con el de 'inheritsFrom' (Forge, Fabric, OptiFine...)."""
+    """Lee el json de la versión y lo fusiona con el de 'inheritsFrom' (Forge, Fabric...)."""
     ruta = os.path.join(carpeta_versiones, vid, vid + ".json")
     with open(ruta, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -1551,6 +1724,82 @@ def construir_comando(vid, usuario, ram, uuid_jugador, con_logs=False, dir_juego
     juego = limpiar([sustituir(a, variables) for a in juego])
     return [java] + memoria + jvm + extra_jvm + [data["mainClass"]] + juego + extra_juego, faltan
 
+# ---------------------------------------------------------------------------
+# DIAGNÓSTICO Y AVISO DE CRASH
+# ---------------------------------------------------------------------------
+def cola_de_archivo(ruta, lineas=60, max_bytes=120_000):
+    """Las últimas 'lineas' líneas de un archivo de texto ('' si no existe)."""
+    try:
+        with open(ruta, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - max_bytes))
+            datos = f.read().decode("utf-8", errors="replace")
+    except OSError as _err:
+        anotar_error("cola_de_archivo", _err)
+        return ""
+    return "\n".join(datos.splitlines()[-lineas:])
+
+# (fragmentos que aparecen en el registro, pista para el jugador); gana la primera que coincide
+_PISTAS_CRASH = (
+    (("could not reserve enough space", "error occurred during initialization of vm"),
+     "Java no pudo reservar esa cantidad de memoria. Bajá la RAM en Configuración."),
+    (("outofmemoryerror", "java heap space", "gc overhead limit"),
+     "Se quedó sin memoria. Subí la RAM en Configuración; con muchos mods suele hacer falta 6 GB o más."),
+    (("unsupportedclassversionerror", "more recent version of the java runtime"),
+     "El Java usado no es el que pide esta versión. Probá «Verificar archivos» en Configuración."),
+    (("missing or unsupported mandatory dependencies", "incompatible mod set", "incompatible mods found",
+      "modresolutionexception", "duplicatemodsfoundexception", "duplicate mod", "mixin apply failed",
+      "mixintransformererror", "could not execute entrypoint", "mod resolution"),
+     "Hay un mod incompatible, repetido o al que le falta otro mod. Probá desactivar los últimos mods que agregaste "
+     "(Gestión de mods)."),
+    (("pixel format not accelerated", "couldn't set pixel format", "glfw error", "opengl"),
+     "Parece un problema con la placa de video: actualizá los drivers gráficos."),
+    (("could not find or load main class", "noclassdeffounderror", "classnotfoundexception"),
+     "Faltan archivos de esta versión. Probá «Verificar archivos» en Configuración."),
+)
+
+def pista_de_crash(texto):
+    bajo = str(texto).lower()
+    for claves, pista in _PISTAS_CRASH:
+        if any(c in bajo for c in claves):
+            return pista
+    return ""
+
+def limpiar_diagnostico(texto):
+    """Quita lo que no debe compartirse: tokens y el nombre de usuario de Windows (en las rutas)."""
+    texto = re.sub(r"(--(?:accessToken|xuid|clientId|uuid)\s+)\S+", r"\1***", texto)
+    texto = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{20,}", r"\1***", texto)
+    for home in {os.path.expanduser("~"), os.path.expanduser("~").replace("\\", "/")}:
+        if len(home) > 3:
+            texto = texto.replace(home, "%USERPROFILE%")
+    return texto
+
+def armar_diagnostico(perfil, cfg, ram_pc, ram_max, codigo_salida=None):
+    """Texto para pegar en un mensaje de soporte: versión, sistema, perfil y el final de los registros."""
+    L = ["=== Diagnóstico de PipoLauncher ===",
+         f"Launcher {VERSION} | Windows {platform.version()} | Python {platform.python_version()} ({platform.machine()})",
+         f"RAM configurada: {cfg.get('ram')} GB (PC: {ram_pc} GB, máximo permitido: {ram_max} GB) | "
+         f"Logs: {'sí' if cfg.get('logs') else 'no'}"]
+    if codigo_salida is not None:
+        L.append(f"Código de salida de Minecraft: {codigo_salida}")
+    if perfil:
+        l = loader_de_perfil(perfil)
+        try:
+            n_mods = sum(1 for m in listar_mods(carpeta_mods(perfil)) if m["activo"])
+        except Exception:
+            n_mods = "?"
+        L.append(f"Perfil: {perfil['nombre']} | versión {perfil['version']} | "
+                 f"cargador {(l['tipo'] + ' ' + l['version']) if l else 'ninguno'} | mods activos: {n_mods}")
+        mp = perfil.get("modpack") or {}
+        if mp:
+            L.append(f"Modpack: {mp.get('rol')} | {mp.get('codigo')} | revisión {mp.get('rev')}")
+    L += ["", "--- Registro del juego (latest.log, últimas líneas) ---", cola_de_archivo(ruta_latest, 80) or "(vacío)",
+          "", "--- instalador.log (últimas líneas) ---",
+          cola_de_archivo(os.path.join(carpeta_logs, "instalador.log"), 25) or "(vacío)",
+          "", "--- launcher.log (errores ignorados, últimas líneas) ---",
+          cola_de_archivo(os.path.join(carpeta_logs, "launcher.log"), 25) or "(vacío)"]
+    return limpiar_diagnostico("\n".join(L))
+
 def iniciar(cmd, registro=None, cwd=None):
     """Sin logs: lanza el juego y se olvida de él. Con logs: captura su salida hacia el registro.
     'cwd' es la carpeta de juego del perfil (por defecto .minecraft). Devuelve (proceso, hilo_lector)."""
@@ -1566,7 +1815,8 @@ def iniciar(cmd, registro=None, cwd=None):
         def borrar_argfile():  # Java lo lee al arrancar; después no debe quedar un token en disco
             try:
                 os.remove(ruta_args)
-            except OSError:
+            except OSError as _err:
+                anotar_error("iniciar.borrar_argfile", _err)
                 pass
         t = threading.Timer(40, borrar_argfile)
         t.daemon = True
@@ -1609,10 +1859,10 @@ def buscar_actualizacion(timeout=6):
     Cualquier fallo (sin internet, límite de la API, JSON raro) se ignora: el launcher abre igual."""
     # el parámetro t evita que GitHub/proxies sirvan una copia guardada de hace un rato
     req = urllib.request.Request(f"{URL_RELEASES_API}&t={int(time.time())}", headers={
-        "User-Agent": f"PipoLauncher/{VERSION}", "Accept": "application/vnd.github+json",
+        "User-Agent": UA_LAUNCHER, "Accept": "application/vnd.github+json",
         "Cache-Control": "no-cache"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with abrir_seguro(req, timeout) as r:
             lista = json.loads(r.read().decode("utf-8"))
         if not isinstance(lista, list):
             return None
@@ -1643,7 +1893,8 @@ def buscar_actualizacion(timeout=6):
             "size": int((asset or {}).get("size") or 0),
             "sha256": digest.split(":", 1)[1] if digest.startswith("sha256:") else "",
         }
-    except Exception:
+    except Exception as _err:
+        anotar_error("buscar_actualizacion", _err)
         return None
 
 def puede_autoactualizar(info):
@@ -1657,11 +1908,11 @@ def descargar_actualizacion(info, progreso, cancelar):
     os.makedirs(carpeta_pipolauncher, exist_ok=True)
     nuevo = os.path.join(carpeta_pipolauncher, ASSET_EXE + ".nuevo")
     parcial = nuevo + ".part"
-    req = urllib.request.Request(info["url"], headers={"User-Agent": f"PipoLauncher/{VERSION}"})
+    req = urllib.request.Request(info["url"], headers={"User-Agent": UA_LAUNCHER})
     h = hashlib.sha256()
     hecho = 0
     try:
-        with urllib.request.urlopen(req, timeout=30) as r, open(parcial, "wb") as f:
+        with abrir_seguro(req, 30) as r, open(parcial, "wb") as f:
             total = int(r.headers.get("Content-Length") or info.get("size") or 0)
             while True:
                 if cancelar.is_set():
@@ -1684,7 +1935,8 @@ def descargar_actualizacion(info, progreso, cancelar):
     except BaseException:
         try:
             os.remove(parcial)
-        except OSError:
+        except OSError as _err:
+            anotar_error("descargar_actualizacion", _err)
             pass
         raise
     return nuevo
@@ -1738,7 +1990,8 @@ def leer_manifiesto_cache():
         with open(ruta_manifiesto, "r", encoding="utf-8") as f:
             m = json.load(f)
         return m if isinstance(m.get("versions"), list) else None
-    except Exception:
+    except Exception as _err:
+        anotar_error("leer_manifiesto_cache", _err)
         return None
 
 def guardar_manifiesto_cache(m):
@@ -1748,20 +2001,20 @@ def guardar_manifiesto_cache(m):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(m, f)
         os.replace(tmp, ruta_manifiesto)
-    except OSError:
+    except OSError as _err:
+        anotar_error("guardar_manifiesto_cache", _err)
         pass
 
 def pedir_manifiesto(timeout=8):
     """Una consulta rápida a Mojang (para la ventana principal). None si no hay conexión."""
     try:
-        req = urllib.request.Request(URL_MANIFIESTO, headers={"User-Agent": "PipoLauncher/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            m = json.loads(r.read().decode("utf-8"))
+        m = json.loads(http_get(URL_MANIFIESTO, timeout, accept="application/json").decode("utf-8"))
         if not isinstance(m.get("versions"), list):
             return None
         guardar_manifiesto_cache(m)
         return m
-    except Exception:
+    except Exception as _err:
+        anotar_error("pedir_manifiesto", _err)
         return None
 
 def esta_instalada(vid):
@@ -1771,7 +2024,7 @@ def esta_instalada(vid):
             and os.path.isfile(os.path.join(carpeta_versiones, vid, vid + ".jar")))
 
 def raiz_de(vid):
-    """Sigue 'inheritsFrom' hasta la versión vanilla de la que parte (Forge, Fabric, OptiFine...)."""
+    """Sigue 'inheritsFrom' hasta la versión vanilla de la que parte (Forge, Fabric...)."""
     for _ in range(5):
         try:
             padre = _leer_json_version(vid).get("inheritsFrom")
@@ -1781,31 +2034,6 @@ def raiz_de(vid):
             return vid
         vid = padre
     return vid
-
-def construir_lista(manifiesto):
-    """Devuelve (ids, no_instaladas). ids: de la más nueva a la más vieja, con todas las vanilla del
-    manifiesto + las versiones locales que Mojang no conoce (Forge, Fabric...), puestas debajo de su base.
-    Sin manifiesto (primera vez sin internet) solo se ven las versiones instaladas."""
-    locales = listar_versiones()
-    if not manifiesto:
-        return locales, set()
-    oficiales = [v["id"] for v in manifiesto.get("versions", []) if v.get("type") in TIPOS_VANILLA]
-    conocidas = set(oficiales)
-    excluidas = {v["id"] for v in manifiesto.get("versions", [])} - conocidas  # snapshots, betas, alphas
-    hijas, sueltas = {}, []
-    for nombre in locales:
-        if nombre in conocidas or nombre in excluidas:
-            continue
-        raiz = raiz_de(nombre)
-        if raiz in conocidas:
-            hijas.setdefault(raiz, []).append(nombre)
-        else:
-            sueltas.append(nombre)
-    ids = sueltas
-    for vid in oficiales:
-        ids.append(vid)
-        ids.extend(hijas.get(vid, []))
-    return ids, {v for v in oficiales if not esta_instalada(v)}
 
 # ---------------------------------------------------------------------------
 # INSTALADOR (.minecraft: versiones, librerías, assets y Java)
@@ -1839,7 +2067,8 @@ def asegurar_launcher_profiles():
             if not isinstance(data, dict):  # dañado: se guarda una copia y se rehace
                 try:
                     os.replace(ruta_profiles, ruta_profiles + ".bak")
-                except OSError:
+                except OSError as _err:
+                    anotar_error("asegurar_launcher_profiles", _err)
                     pass
                 data = {}
         cambio = not existe
@@ -1853,7 +2082,8 @@ def asegurar_launcher_profiles():
                 json.dump(data, f, indent=2)
             os.replace(tmp, ruta_profiles)
         return True
-    except OSError:
+    except OSError as _err:
+        anotar_error("asegurar_launcher_profiles", _err)
         return False
 
 # ---------------------------------------------------------------------------
@@ -1868,7 +2098,8 @@ def version_java_de(exe):
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         r = subprocess.run([exe, "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=20, creationflags=flags, stdin=subprocess.DEVNULL)
-    except Exception:
+    except Exception as _err:
+        anotar_error("version_java_de", _err)
         return None
     m = re.search(r'version "(\d+)(?:\.(\d+))?', (r.stderr or "") + (r.stdout or ""))
     if r.returncode != 0 or not m:
@@ -1895,9 +2126,11 @@ def buscar_java_sistema():
                         ver = winreg.QueryValueEx(k, "CurrentVersion")[0]
                         with winreg.OpenKey(k, ver) as kv:
                             cand.append(os.path.join(winreg.QueryValueEx(kv, "JavaHome")[0], "bin", "java.exe"))
-                except OSError:
+                except OSError as _err:
+                    anotar_error("buscar_java_sistema", _err)
                     continue
-    except ImportError:
+    except ImportError as _err:
+        anotar_error("buscar_java_sistema", _err)
         pass
     raices = [os.getenv("ProgramFiles"), os.getenv("ProgramW6432"), os.getenv("ProgramFiles(x86)"),
               os.path.join(carpeta_local, "Programs") if carpeta_local else None]
@@ -1906,7 +2139,8 @@ def buscar_java_sistema():
     for raiz in filter(None, raices):
         try:
             nivel1 = os.listdir(raiz)
-        except OSError:
+        except OSError as _err:
+            anotar_error("buscar_java_sistema", _err)
             continue
         for n1 in nivel1:
             if not any(m in n1.lower() for m in marcas):
@@ -1916,12 +2150,14 @@ def buscar_java_sistema():
             try:
                 for n2 in os.listdir(p1):
                     cand.append(os.path.join(p1, n2, "bin", "java.exe"))
-            except OSError:
+            except OSError as _err:
+                anotar_error("buscar_java_sistema", _err)
                 pass
     try:  # el que instala el propio PipoLauncher
         for n in os.listdir(carpeta_java_local):
             cand.append(os.path.join(carpeta_java_local, n, "bin", "java.exe"))
-    except OSError:
+    except OSError as _err:
+        anotar_error("buscar_java_sistema", _err)
         pass
 
     vistos = set()
@@ -1962,7 +2198,8 @@ def registrar_java_usuario(java_exe):
     programa la tiene. Es 'mejor esfuerzo': si algo falla, el Java queda instalado igual."""
     try:
         import winreg
-    except ImportError:
+    except ImportError as _err:
+        anotar_error("registrar_java_usuario", _err)
         return
     try:
         bin_dir = os.path.dirname(java_exe)
@@ -1982,7 +2219,8 @@ def registrar_java_usuario(java_exe):
                 winreg.SetValueEx(k, "JAVA_HOME", 0, winreg.REG_SZ, home)
         try:  # avisar a Windows para que las ventanas nuevas lean las variables
             ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, None)
-        except Exception:
+        except Exception as _err:
+            anotar_error("registrar_java_usuario", _err)
             pass
         try:
             winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ".jar"))
@@ -1994,16 +2232,20 @@ def registrar_java_usuario(java_exe):
                 winreg.SetValue(k, "", winreg.REG_SZ, f'"{javaw}" -jar "%1" %*')
             try:
                 ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
-            except Exception:
+            except Exception as _err:
+                anotar_error("registrar_java_usuario", _err)
                 pass
-    except OSError:
+    except OSError as _err:
+        anotar_error("registrar_java_usuario", _err)
         pass
 
 class Cancelado(Exception):
     pass
 
 class ErrorRed(Exception):
-    pass
+    def __init__(self, url="", causa=None):
+        super().__init__(url)
+        self.causa = causa   # el error técnico original (para explicarlo con explicar_error)
 
 class ErrorVersion(Exception):
     pass
@@ -2019,7 +2261,8 @@ def _marcar_java(comp):
     try:
         os.makedirs(os.path.dirname(marca_java(comp)), exist_ok=True)
         open(marca_java(comp), "w").close()
-    except OSError:
+    except OSError as _err:
+        anotar_error("_marcar_java", _err)
         pass
 
 class Instalador:
@@ -2037,6 +2280,7 @@ class Instalador:
         self._hechos = 0
         self._exitos = 0
         self._bytes = 0
+        self._muestras = []   # (momento, bytes) para calcular velocidad y tiempo restante
         self._fallidos = []
         self._motivos = {}   # destino -> por qué falló la descarga (para mostrárselo al jugador)
         self._log_limpio = False
@@ -2054,8 +2298,28 @@ class Instalador:
             s = {"titulo": self._titulo, "detalle": self._detalle, "frac": None}
             if self._total_archivos:
                 s["frac"] = min(1.0, self._bytes / self._total_bytes) if self._total_bytes else 0.0
-                s["detalle"] = (f"{self._hechos} de {self._total_archivos} archivos  ·  "
-                                f"{self._bytes / 1048576:.0f} de {self._total_bytes / 1048576:.0f} MB")
+                det = (f"{self._hechos} de {self._total_archivos} archivos  ·  "
+                       f"{self._bytes / 1048576:.0f} de {self._total_bytes / 1048576:.0f} MB")
+                # velocidad: promedio de los últimos ~4 s (muestras tomadas en cada consulta de la interfaz)
+                ahora = time.monotonic()
+                m = self._muestras
+                if m and self._bytes < m[-1][1]:   # empezó otra fase: se reinicia la medición
+                    m.clear()
+                if not m or m[-1][1] != self._bytes or ahora - m[-1][0] >= 0.5:
+                    m.append((ahora, self._bytes))
+                while len(m) > 2 and ahora - m[0][0] > 4:
+                    m.pop(0)
+                vel = eta = None
+                if len(m) >= 2 and m[-1][0] - m[0][0] >= 0.5:
+                    vel = max(0.0, (m[-1][1] - m[0][1]) / (m[-1][0] - m[0][0]))
+                if vel and vel > 1024 and self._total_bytes > self._bytes:
+                    eta = (self._total_bytes - self._bytes) / vel
+                if vel and vel > 1024:
+                    det += f"  ·  {vel / 1048576:.1f} MB/s".replace(".", ",")
+                    if eta is not None:
+                        det += f"  ·  {fmt_tiempo(eta)}"
+                s["vel"], s["eta"] = vel, eta
+                s["detalle"] = det
             return s
 
     def _log(self, msg):
@@ -2063,22 +2327,17 @@ class Instalador:
             os.makedirs(carpeta_logs, exist_ok=True)
             with open(os.path.join(carpeta_logs, "instalador.log"), "a", encoding="utf-8") as f:
                 f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
-        except OSError:
+        except OSError as _err:
+            anotar_error("Instalador._log", _err)
             pass
 
     # ----- red -----
     def _json(self, url):
-        for intento in range(3):
-            if self._cancelar.is_set():
-                raise Cancelado()
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "PipoLauncher/1.0"})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    return json.loads(r.read().decode("utf-8"))
-            except (urllib.error.URLError, OSError, ValueError) as e:
-                self._log(f"Fallo al leer {url}: {e} (intento {intento + 1})")
-                time.sleep(1)
-        raise ErrorRed(url)
+        try:
+            return json.loads(http_get(url, 20, 3, self._cancelar.is_set, accept="application/json",
+                                       log=self._log).decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise ErrorRed(url, causa=e)
 
     def obtener_manifiesto(self):
         """Manifiesto actual de Mojang; si no hay internet, la última copia guardada."""
@@ -2093,7 +2352,7 @@ class Instalador:
                 return m
             raise
 
-    def _descargar(self, url, destino, sha1=None, size=0, contar=False, algo="sha1", ua="PipoLauncher/1.0"):
+    def _descargar(self, url, destino, sha1=None, size=0, contar=False, algo="sha1", ua=None):
         """Descarga a un .part, verifica el hash (SHA1 por defecto) y recién ahí lo mueve a su lugar definitivo."""
         os.makedirs(os.path.dirname(destino), exist_ok=True)
         tmp = destino + ".part"
@@ -2102,7 +2361,7 @@ class Instalador:
             local = 0
             try:
                 h = hashlib.new(algo)
-                req = urllib.request.Request(url, headers={"User-Agent": ua})
+                req = urllib.request.Request(url, headers={"User-Agent": ua or UA_LAUNCHER})
                 with abrir_seguro(req, 30, sin_verificar_ok=bool(sha1) and url_mod_valida(url)) as r, open(tmp, "wb") as f:
                     while True:
                         if self._cancelar.is_set():
@@ -2137,13 +2396,14 @@ class Instalador:
     def _borrar(ruta):
         try:
             os.remove(ruta)
-        except OSError:
+        except OSError as _err:
+            anotar_error("Instalador._borrar", _err)
             pass
 
     def _bajar(self, tarea):
         url, destino, sha1, size = tarea
         try:
-            ua = f"PipoLauncher/{VERSION} ({URL_INFO})" if url_mod_valida(url) else "PipoLauncher/1.0"
+            ua = UA_MODRINTH if url_mod_valida(url) else UA_LAUNCHER
             self._descargar(url, destino, sha1, size, contar=True, ua=ua)
             with self._lock:
                 self._hechos += 1
@@ -2174,7 +2434,8 @@ class Instalador:
     def _ok(destino, size):
         try:
             return os.path.getsize(destino) == size if size else os.path.isfile(destino)
-        except OSError:
+        except OSError as _err:
+            anotar_error("Instalador._ok", _err)
             return False
 
     def _agregar(self, tareas, url, destino, sha1, size):
@@ -2210,7 +2471,8 @@ class Instalador:
         for v in data["_cadena"]:
             try:
                 raw = _leer_json_version(v)
-            except Exception:
+            except Exception as _err:
+                anotar_error("Instalador._plan_version", _err)
                 continue
             cl = (raw.get("downloads") or {}).get("client")
             if cl and cl.get("url"):
@@ -2419,7 +2681,8 @@ class Instalador:
             sha1 = None
             try:  # el maven publica el SHA1 junto al archivo: si se puede leer, se verifica la descarga
                 sha1 = _pedir(base + ".sha1", 15).decode("ascii", "replace").split()[0]
-            except Exception:
+            except Exception as _err:
+                anotar_error("Instalador._instalar_forge", _err)
                 pass
             self._fase(f"Descargando Forge {full}", "Instalador oficial…")
             self._descargar(base, jar, sha1=sha1)
@@ -2611,7 +2874,8 @@ class Instalador:
             if not self._log_limpio:  # una instalación con cargador de mods llama a ejecutar() dos veces: un solo log
                 open(os.path.join(carpeta_logs, "instalador.log"), "w").close()
                 self._log_limpio = True
-        except OSError:
+        except OSError as _err:
+            anotar_error("Instalador.ejecutar", _err)
             pass
         with self._lock:  # contadores desde cero en cada pasada
             self._total_archivos = self._total_bytes = self._hechos = self._exitos = self._bytes = 0
@@ -2706,7 +2970,381 @@ class Instalador:
         res["descargados"] = self._exitos
         res["mb"] = round(self._bytes / 1048576)
         res["errores"] = list(self._fallidos)
+        res["motivo"] = next(iter(self._motivos.values()), "")   # por qué falló (el primero), para explicárselo al jugador
         return res
+
+# ---------------------------------------------------------------------------
+# DISCORD RICH PRESENCE (sin librerías: se habla directo con el Discord de la PC por su canal local)
+# ---------------------------------------------------------------------------
+def _varint(n):
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+
+def _leer_exacto(s, n):
+    datos = b""
+    while len(datos) < n:
+        t = s.recv(n - len(datos))
+        if not t:
+            raise ConnectionError("el servidor cerró la conexión")
+        datos += t
+    return datos
+
+def _leer_varint(s):
+    n = 0
+    for i in range(5):
+        b = _leer_exacto(s, 1)[0]
+        n |= (b & 0x7F) << (7 * i)
+        if not b & 0x80:
+            return n
+    raise ValueError("varint demasiado largo")
+
+def _texto_motd(d):
+    """El MOTD puede ser texto o un objeto con 'text' y 'extra': se aplana y se sacan los códigos de color (§x)."""
+    if isinstance(d, str):
+        t = d
+    elif isinstance(d, dict):
+        t = str(d.get("text", "")) + "".join(_texto_motd(x) for x in d.get("extra", []) if x)
+    elif isinstance(d, list):
+        t = "".join(_texto_motd(x) for x in d)
+    else:
+        t = ""
+    return re.sub(r"§.", "", t)
+
+def ping_servidor(host, puerto, timeout=3):
+    """Server List Ping de Minecraft (el mismo que usa la lista de servidores del juego).
+    Devuelve {'online','max','motd'} o lanza OSError/ValueError si el servidor no responde."""
+    with socket.create_connection((host, puerto), timeout) as s:
+        s.settimeout(timeout)
+        hb = host.encode("utf-8")
+        h = b"\x00" + _varint(767) + _varint(len(hb)) + hb + struct.pack(">H", puerto) + _varint(1)
+        s.sendall(_varint(len(h)) + h + b"\x01\x00")
+        total = _leer_varint(s)
+        if not 0 < total <= 2_000_000:
+            raise ValueError("respuesta inválida")
+        datos = _leer_exacto(s, total)
+    pos = 0
+    while datos[pos] & 0x80:   # id del paquete
+        pos += 1
+    pos += 1
+    n, i = 0, 0
+    while True:                # largo del texto JSON
+        b = datos[pos]
+        pos += 1
+        n |= (b & 0x7F) << (7 * i)
+        i += 7
+        if not b & 0x80:
+            break
+    info = json.loads(datos[pos:pos + n].decode("utf-8", "replace"))
+    jug = info.get("players") or {}
+    return {"online": int(jug.get("online", 0)), "max": int(jug.get("max", 0)),
+            "motd": _texto_motd(info.get("description")).strip()}
+
+def _nbt_leer(b, pos, tipo):
+    """Lector mínimo de NBT (alcanza para servers.dat). Devuelve (valor, nueva_posición)."""
+    if tipo == 1:
+        return b[pos], pos + 1
+    if tipo == 2:
+        return struct.unpack(">h", b[pos:pos + 2])[0], pos + 2
+    if tipo == 3:
+        return struct.unpack(">i", b[pos:pos + 4])[0], pos + 4
+    if tipo == 4:
+        return struct.unpack(">q", b[pos:pos + 8])[0], pos + 8
+    if tipo == 5:
+        return struct.unpack(">f", b[pos:pos + 4])[0], pos + 4
+    if tipo == 6:
+        return struct.unpack(">d", b[pos:pos + 8])[0], pos + 8
+    if tipo == 7:
+        n = struct.unpack(">i", b[pos:pos + 4])[0]
+        return b[pos + 4:pos + 4 + n], pos + 4 + n
+    if tipo == 8:
+        n = struct.unpack(">H", b[pos:pos + 2])[0]
+        return b[pos + 2:pos + 2 + n].decode("utf-8", "replace"), pos + 2 + n
+    if tipo == 9:
+        t = b[pos]
+        n = struct.unpack(">i", b[pos + 1:pos + 5])[0]
+        pos += 5
+        out = []
+        for _ in range(n):
+            v, pos = _nbt_leer(b, pos, t)
+            out.append(v)
+        return out, pos
+    if tipo == 10:
+        out = {}
+        while b[pos] != 0:
+            t = b[pos]
+            ln = struct.unpack(">H", b[pos + 1:pos + 3])[0]
+            nombre = b[pos + 3:pos + 3 + ln].decode("utf-8", "replace")
+            out[nombre], pos = _nbt_leer(b, pos + 3 + ln, t)
+        return out, pos + 1
+    if tipo == 11:
+        n = struct.unpack(">i", b[pos:pos + 4])[0]
+        return None, pos + 4 + 4 * n
+    if tipo == 12:
+        n = struct.unpack(">i", b[pos:pos + 4])[0]
+        return None, pos + 4 + 8 * n
+    raise ValueError(f"tag NBT desconocido: {tipo}")
+
+def servidores_guardados(ruta):
+    """[(nombre, ip)] de la lista de servidores del juego (servers.dat). Vacío si no existe o no se puede leer."""
+    try:
+        with open(ruta, "rb") as f:
+            b = f.read(2_000_000)
+        if b[:2] == b"\x1f\x8b":
+            import gzip
+            b = gzip.decompress(b)
+        if not b or b[0] != 10:
+            return []
+        ln = struct.unpack(">H", b[1:3])[0]
+        raiz, _ = _nbt_leer(b, 3 + ln, 10)
+        return [(str(s.get("name", "")), str(s.get("ip", ""))) for s in raiz.get("servers", []) if isinstance(s, dict)]
+    except FileNotFoundError:
+        return []
+    except Exception as _err:
+        anotar_error("servidores_guardados", _err)
+        return []
+
+def _norm_dir(ip, puerto_defecto=25565):
+    ip = ip.strip().lower()
+    m = re.match(r"^(.*?)(?::(\d+))?$", ip)
+    return m.group(1), int(m.group(2) or puerto_defecto)
+
+def nombre_de_servidor(guardados, host, puerto):
+    """Nombre con el que el jugador guardó ese servidor en el juego (nunca la IP)."""
+    h, p = host.lower(), puerto
+    for nombre, ip in guardados:
+        if nombre.strip() and _norm_dir(ip) == (h, p):
+            return re.sub(r"§.", "", nombre).strip()
+    return None
+
+
+class VigiaJuego:
+    """Mira el registro propio del juego (logs\\latest.log de la carpeta de juego) para saber si el jugador está en
+    el menú, en un mundo individual o en un servidor, y cada ~30 s le pregunta al servidor cuántos jugadores hay.
+    Limitación: al salir de un servidor al menú el juego no deja nada escrito, así que se sigue mostrando el último
+    servidor hasta que se entra a otro mundo o se cierra el juego."""
+    RE_CONECTA = re.compile(r"^\[[^\]]*\] \[(?:Render|Client) thread/INFO\]: Connecting to ([^,\s]+), (\d+)\s*$")
+
+    def __init__(self, ruta_log, ruta_servers, desde):
+        self.ruta_log, self.ruta_servers, self.desde = ruta_log, ruta_servers, desde
+        self.modo = "menu"          # menu | solo | servidor
+        self.host = self.puerto = None
+        self.nombre = None
+        self.jugadores = None       # (en línea, máximo)
+        self._pos = 0
+        self._ping_t = 0.0
+        self._ping_ocupado = False
+        self._gen = 0               # para descartar respuestas de un servidor anterior
+
+    def _linea(self, l):
+        m = self.RE_CONECTA.match(l)
+        if m:
+            self.modo, self.host, self.puerto = "servidor", m.group(1), int(m.group(2))
+            self.nombre, self.jugadores, self._ping_t = None, None, 0.0
+            self._gen += 1
+            self.nombre = nombre_de_servidor(servidores_guardados(self.ruta_servers), self.host, self.puerto)
+        elif "Starting integrated minecraft server" in l:
+            self.modo, self.jugadores = "solo", None
+            self._gen += 1
+        elif self.modo == "solo" and "[Server thread/INFO]: Stopping server" in l:
+            self.modo = "menu"
+
+    def leer(self):
+        try:
+            st = os.stat(self.ruta_log)
+            if st.st_mtime < self.desde - 2:   # es el registro de una sesión anterior
+                return
+            if st.st_size < self._pos:
+                self._pos = 0
+            if st.st_size == self._pos:
+                return
+            with open(self.ruta_log, "rb") as f:
+                f.seek(self._pos)
+                datos = f.read(min(st.st_size - self._pos, 4_000_000))
+        except OSError:
+            return
+        i = datos.rfind(b"\n")
+        if i < 0:
+            return
+        self._pos += i + 1
+        for l in datos[:i].decode("utf-8", "replace").splitlines():
+            self._linea(l)
+
+    def _pingear(self, gen, host, puerto):
+        try:
+            r = ping_servidor(host, puerto)
+            if gen == self._gen:
+                self.jugadores = (r["online"], r["max"])
+                if not self.nombre and r["motd"]:
+                    self.nombre = r["motd"].splitlines()[0].strip()[:32] or None
+        except (OSError, ValueError) as _err:
+            anotar_error("VigiaJuego.ping", _err)   # servidor sin respuesta: se muestra sin cantidad
+        finally:
+            self._ping_ocupado = False
+
+    def tick(self):
+        self.leer()
+        if self.modo == "servidor" and not self._ping_ocupado and time.time() - self._ping_t > 30:
+            self._ping_t, self._ping_ocupado = time.time(), True
+            threading.Thread(target=self._pingear, args=(self._gen, self.host, self.puerto), daemon=True).start()
+
+    def texto(self):
+        """Segunda línea de la presencia."""
+        if self.modo == "solo":
+            return "Mundo singleplayer"
+        if self.modo == "servidor":
+            t = self.nombre or "Servidor multijugador"
+            if self.jugadores:
+                t += f" · {self.jugadores[0]}/{self.jugadores[1]}"
+            return t
+        return "En el menú del juego"
+
+
+class PresenciaDiscord:
+    """Rich Presence por el canal local de Discord (IPC). Corre en un hilo propio: si Discord no está abierto no pasa
+    nada y se reintenta solo. 'activo' decide en cada momento si se muestra (casilla de la configuración)."""
+    def __init__(self, app_id, activo=lambda: True):
+        self.app_id, self._activo = str(app_id), activo
+        self._act = None          # lo que se quiere mostrar
+        self._enviado = None      # lo que Discord tiene ahora
+        self._ultimo = 0.0
+        self._ev = threading.Event()
+        self._hilo = None
+        self._fin = False
+        self._canal = None
+
+    # ----- uso desde la interfaz -----
+    def poner(self, details, state=None, inicio=None):
+        self._act = {"details": details, "state": state, "start": inicio}
+        self.despertar()
+
+    def despertar(self):
+        if self._hilo is None and not self._fin:
+            self._hilo = threading.Thread(target=self._bucle, daemon=True)
+            self._hilo.start()
+        self._ev.set()
+
+    def cerrar(self):
+        self._fin = True
+        self._ev.set()
+        try:
+            if self._canal and self._enviado is not None:
+                self._enviar(None)
+        except Exception as _err:
+            anotar_error("PresenciaDiscord.cerrar", _err)
+        self._desconectar()
+
+    # ----- conexión -----
+    def _rutas(self):
+        if os.name == "nt":
+            return [rf"\\?\pipe\discord-ipc-{i}" for i in range(10)]
+        bases = [os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP")] + ["/tmp"]
+        out = []
+        for b in filter(None, bases):
+            out += [os.path.join(b, f"discord-ipc-{i}") for i in range(10)]
+            out += [os.path.join(b, "app", "com.discordapp.Discord", f"discord-ipc-{i}") for i in range(10)]
+            out += [os.path.join(b, "snap.discord", f"discord-ipc-{i}") for i in range(10)]
+        return out
+
+    def _conectar(self):
+        ultimo = None
+        for ruta in self._rutas():
+            try:
+                if os.name == "nt":
+                    f = open(ruta, "r+b", buffering=0)
+                    self._canal = ("pipe", f)
+                else:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(5)
+                    s.connect(ruta)
+                    self._canal = ("sock", s)
+                self._marco(0, {"v": 1, "client_id": self.app_id})
+                self._leer_marco()   # READY
+                return
+            except OSError as e:
+                ultimo = e
+                self._desconectar()
+        raise ConnectionError(f"Discord no está abierto ({ultimo})")
+
+    def _desconectar(self):
+        try:
+            if self._canal:
+                self._canal[1].close()
+        except OSError as _err:
+            anotar_error("PresenciaDiscord._desconectar", _err)
+        self._canal = None
+        self._enviado = None
+
+    # ----- protocolo: [código int32][largo int32][JSON] -----
+    def _marco(self, codigo, datos):
+        cuerpo = json.dumps(datos).encode("utf-8")
+        paquete = struct.pack("<ii", codigo, len(cuerpo)) + cuerpo
+        tipo, c = self._canal
+        if tipo == "pipe":
+            c.write(paquete)
+        else:
+            c.sendall(paquete)
+
+    def _leer_n(self, n):
+        tipo, c = self._canal
+        datos = b""
+        while len(datos) < n:
+            t = c.read(n - len(datos)) if tipo == "pipe" else c.recv(n - len(datos))
+            if not t:
+                raise ConnectionError("Discord cerró la conexión")
+            datos += t
+        return datos
+
+    def _leer_marco(self):
+        codigo, largo = struct.unpack("<ii", self._leer_n(8))
+        if not 0 <= largo <= 65536:
+            raise ConnectionError("respuesta inválida de Discord")
+        return codigo, json.loads(self._leer_n(largo).decode("utf-8", "replace"))
+
+    def _enviar(self, act):
+        actividad = None
+        if act:
+            actividad = {"details": str(act["details"])[:128],
+                         "assets": {"large_image": DISCORD_IMAGEN, "large_text": "PipoLauncher"}}
+            if act.get("state"):
+                actividad["state"] = str(act["state"])[:128]
+            if act.get("start"):
+                actividad["timestamps"] = {"start": int(act["start"])}
+        self._marco(1, {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid(), "activity": actividad},
+                        "nonce": os.urandom(8).hex()})
+        _c, resp = self._leer_marco()
+        if resp.get("evt") == "ERROR":
+            raise ConnectionError(f"Discord rechazó la presencia: {resp.get('data')}")
+
+    def _bucle(self):
+        while not self._fin:
+            self._ev.wait(10)
+            self._ev.clear()
+            if self._fin:
+                break
+            deseada = self._act if self._activo() else None
+            if deseada == self._enviado and (self._canal or deseada is None):
+                continue
+            if deseada is None and self._enviado is None:
+                continue
+            falta = 4 - (time.time() - self._ultimo)   # Discord limita la cantidad de cambios por segundo
+            if falta > 0:
+                time.sleep(falta)
+            try:
+                if not self._canal:
+                    self._conectar()
+                self._enviar(deseada)
+                self._enviado, self._ultimo = deseada, time.time()
+            except OSError:   # Discord cerrado o sin responder: se reintenta en el próximo ciclo
+                self._desconectar()
+            except Exception as _err:
+                anotar_error("PresenciaDiscord", _err)
+                self._desconectar()
+
 
 # ---------------------------------------------------------------------------
 # INTERFAZ
@@ -2772,6 +3410,7 @@ C_GRIS = "#9db89d"
 
 
 def main():
+    global messagebox
     cfg = cargar_config()
     asegurar_launcher_profiles()  # Forge & cía. no se instalan sin este archivo
     total_ram = ram_total_gb()
@@ -2781,7 +3420,8 @@ def main():
         migrar_perfiles_antiguos(cfg)  # perfiles del sistema anterior (uno por versión) -> perfiles con nombre
         if os.path.isfile(ruta_args):   # restos de un lanzamiento anterior (podría contener un token)
             os.remove(ruta_args)
-    except OSError:
+    except OSError as _err:
+        anotar_error("main", _err)
         pass
 
     ventana = tk.Tk()
@@ -2796,7 +3436,8 @@ def main():
 
     try:
         ventana.iconbitmap(ruta_recurso("icono.ico"))
-    except Exception:
+    except Exception as _err:
+        anotar_error("main", _err)
         pass
 
     img_principal, img_config = hacer_fondos(W, H, BARRA)
@@ -2807,7 +3448,8 @@ def main():
     estilo = ttk.Style(ventana)
     try:
         estilo.theme_use("clam")
-    except tk.TclError:
+    except tk.TclError as _err:
+        anotar_error("main", _err)
         pass
     estilo.configure("Pipo.TCombobox", fieldbackground=C_CAMPO, background="#2d4a2d", foreground="white",
                      arrowcolor="white", bordercolor=C_BORDE, lightcolor=C_BORDE, darkcolor=C_BORDE,
@@ -2868,7 +3510,8 @@ def main():
                                 outline="#0c160c", width=2, tags="enlace")
         canvas.create_image(30, 40, image=ventana.logo, anchor="w", tags="enlace")
         x_titulo = 30 + LOGO + 12
-    except Exception:
+    except Exception as _err:
+        anotar_error("main", _err)
         pass
     t1 = texto(canvas, x_titulo, 40, "PIPO", fuente_titulo, anchor="w")
     x2 = canvas.bbox(t1[-1])[2]
@@ -2912,6 +3555,14 @@ def main():
               "inst": None, "cerrando": False, "perfiles": [], "sel": None, "cuenta": leer_cuenta(), "sesion": None,
               # versiones de Forge/Fabric de internet: copia en disco + estado de la consulta (idle|cargando|ok|error)
               "remotos": leer_loaders_cache(), "rem": "idle", "aviso_mp": "", "inactivos_avisados": set()}
+
+    # Discord Rich Presence: se muestra mientras cfg["discord"] sea True (casilla en Configuración)
+    discord = PresenciaDiscord(DISCORD_APP_ID, lambda: cfg.get("discord", True))
+    atexit.register(discord.cerrar)
+    t_launcher = int(time.time())
+
+    def discord_menu():
+        discord.poner("En el menú", "PipoLauncher", t_launcher)
 
     # Línea de estado: avisos (sin conexión) y, durante una descarga, el avance
     linea = texto(canvas, W // 2, H - BARRA - 18, "", ("Segoe UI", 10, "bold"))
@@ -3045,28 +3696,6 @@ def main():
     combo.bind("<<ComboboxSelected>>", al_elegir_perfil)
 
     # ----- ventanas auxiliares -----
-    def ventana_modal(titulo, ancho, alto):
-        top = tk.Toplevel(ventana)
-        top.title(titulo)
-        top.configure(bg="#142016")
-        top.resizable(False, False)
-        top.transient(ventana)
-        x = ventana.winfo_x() + (W - ancho) // 2
-        y = ventana.winfo_y() + (H - alto) // 2
-        top.geometry(f"{ancho}x{alto}+{max(x, 0)}+{max(y, 0)}")
-        try:
-            top.iconbitmap(ruta_recurso("icono.ico"))
-        except Exception:
-            pass
-        return top
-
-    def abrir_modal(top):
-        try:
-            top.grab_set()
-        except tk.TclError:
-            pass
-        top.focus_force()
-
     # ----- pantallas dentro de la ventana (como la de configuración) -----
     # Teclas de la pantalla abierta: Enter / Escape. Se pone un solo atajo global y cada pantalla fija sus acciones.
     atajos = {"enter": None, "esc": None}
@@ -3096,6 +3725,80 @@ def main():
     def colocar(w, x0, y0, x, y, ancho=None, alto=None, **kw):
         w.place(x=x0 + x, y=y0 + y, width=ancho, height=alto, **kw)
 
+    # ----- mensajes dentro de la ventana (reemplazan a los cuadros nativos de Windows) -----
+    def dialogo(titulo, mensaje, botones, icono="info", defecto=0, cancelar=None):
+        """Mensaje como pantalla de la ventana principal. botones: [(texto, valor)]; devuelve el valor elegido.
+        Enter elige el botón por defecto y Escape el de 'cancelar'. Bloquea (como los cuadros nativos) hasta responder."""
+        try:
+            if str(ventana.state()) in ("withdrawn", "iconic"):   # el juego está abierto y el launcher oculto
+                ventana.deiconify()
+            ventana.lift()
+        except tk.TclError as _err:
+            anotar_error("main.dialogo", _err)
+            return cancelar
+        mensaje = str(mensaje)
+        fuente = ("Segoe UI", 10)
+        medidor = tk.Canvas(ventana)
+        bb = medidor.bbox(medidor.create_text(0, 0, text=mensaje, font=fuente, width=472, anchor="nw"))
+        medidor.destroy()
+        alto_txt = (bb[3] - bb[1]) if bb else 20
+        largo = alto_txt > 250
+        alto_txt = 250 if largo else alto_txt
+        alto = 76 + alto_txt + 24 + 36 + 22
+        panel, x0, y0, _t = nuevo_panel(520, alto)
+        color = {"info": C_VERDE, "warning": C_AMBAR, "error": "#e05555", "question": C_VERDE}.get(icono, C_VERDE)
+        letra = {"info": "i", "warning": "!", "error": "×", "question": "?"}.get(icono, "i")
+        panel.create_oval(x0 + 24, y0 + 24, x0 + 52, y0 + 52, outline=color, width=2)
+        panel.create_text(x0 + 38, y0 + 38, text=letra, font=("Segoe UI", 13, "bold"), fill=color)
+        panel.create_text(x0 + 64, y0 + 38, text=str(titulo), anchor="w", font=("Segoe UI", 14, "bold"), fill="white")
+        if largo:
+            caja = tk.Text(panel, font=fuente, bg=C_CAMPO, fg="white", relief="flat", bd=0, wrap="word", padx=8,
+                           pady=6, cursor="arrow")
+            caja.insert("1.0", mensaje)
+            caja.configure(state="disabled")
+            sb = ttk.Scrollbar(panel, orient="vertical", command=caja.yview, style="Pipo.Vertical.TScrollbar")
+            caja.configure(yscrollcommand=sb.set)
+            colocar(caja, x0, y0, 24, 72, 456, alto_txt)
+            colocar(sb, x0, y0, 482, 72, 14, alto_txt)
+        else:
+            panel.create_text(x0 + 24, y0 + 72, text=mensaje, anchor="nw", width=472, font=fuente, fill="white")
+        var = tk.IntVar(value=-2)
+        idx_esc = next((i for i, b in enumerate(botones) if b[1] == cancelar), len(botones) - 1)
+        previos = dict(atajos)
+        propia = [False]
+
+        def elegir(i):
+            if var.get() == -2:
+                propia[0] = True
+                var.set(i)
+        ancho_b, sep = 124, 10
+        xb = 520 - 24 - (ancho_b * len(botones) + sep * (len(botones) - 1))
+        for i, (txt, _v) in enumerate(botones):
+            principal = (i == defecto)
+            colocar(boton(panel, txt, C_VERDE if principal else "#2a3d2a", C_VERDE_H if principal else "#3a5a3a",
+                          ("Segoe UI", 10, "bold" if principal else "normal"), lambda i=i: elegir(i),
+                          fg="#0c1a0c" if principal else "white"),
+                    x0, y0, xb + i * (ancho_b + sep), 76 + alto_txt + 24, ancho_b, 36)
+        atajos["enter"], atajos["esc"] = (lambda: elegir(defecto)), (lambda: elegir(idx_esc))
+        # si la pantalla se destruye desde afuera (cerrar_paneles, cierre de la ventana) no hay que quedar esperando
+        panel.bind("<Destroy>", lambda e: e.widget is panel and var.get() == -2 and var.set(idx_esc))
+        panel.focus_set()
+        try:
+            ventana.wait_variable(var)
+        except tk.TclError as _err:   # la ventana principal se cerró mientras esperaba
+            anotar_error("main.dialogo", _err)
+            return cancelar
+        i = var.get() if var.get() >= 0 else idx_esc
+        if propia[0]:
+            try:
+                panel.destroy()
+            except tk.TclError as _err:
+                anotar_error("main.dialogo", _err)
+            atajos.update(previos)
+        return botones[i][1]
+
+    messagebox = _Mensajes(dialogo)
+
     def abrir_carpeta(ruta):
         try:
             os.makedirs(ruta, exist_ok=True)
@@ -3104,7 +3807,7 @@ def main():
             else:
                 subprocess.Popen(["xdg-open", ruta])
         except Exception as e:
-            messagebox.showerror("Carpeta", f"No se pudo abrir la carpeta:\n{e}", parent=ventana)
+            messagebox.showerror("Carpeta", f"No se pudo abrir la carpeta:\n{e}")
 
     # Versiones de Forge/Fabric de internet: se piden UNA vez por sesión y en segundo plano (el resultado queda en
     # estado["remotos"] y en disco). Si falla (sin internet) se reintenta la próxima vez que se abra el perfil.
@@ -3301,7 +4004,7 @@ def main():
                 else:
                     pid = crear_perfil(nombre, vid, var_args.get(), loader)["id"]
             except (OSError, ValueError) as e:
-                messagebox.showerror("Perfil", f"No se pudo guardar el perfil:\n{e}", parent=ventana)
+                messagebox.showerror("Perfil", f"No se pudo guardar el perfil:\n{e}")
                 return
             cfg["perfil"], cfg["version"] = pid, vid
             guardar_config(cfg)
@@ -3314,12 +4017,12 @@ def main():
                     "Eliminar perfil",
                     f"¿Eliminar el perfil «{perfil['nombre']}»?\n\nSe borra su carpeta de juego (mods, mundos, opciones y "
                     f"capturas): {mb:.0f} MB.\nNo se puede deshacer. La versión de Minecraft no se borra.",
-                    icon="warning", default="no", parent=ventana):
+                    icon="warning", default="no"):
                 return
             try:
                 eliminar_perfil(perfil["id"])
             except (OSError, ValueError) as e:
-                messagebox.showerror("Perfil", f"No se pudo eliminar el perfil:\n{e}", parent=ventana)
+                messagebox.showerror("Perfil", f"No se pudo eliminar el perfil:\n{e}")
                 return
             if cfg["perfil"] == perfil["id"]:
                 cfg["perfil"] = ""
@@ -3517,7 +4220,7 @@ def main():
                     fallos.append(f"{m['archivo']}: {e}")
             cargar(nuevos)
             if fallos:
-                messagebox.showwarning("Mods", "No se pudo cambiar:\n" + "\n".join(fallos[:8]), parent=ventana)
+                messagebox.showwarning("Mods", "No se pudo cambiar:\n" + "\n".join(fallos[:8]))
 
         def doble_clic(e):
             if arbol.identify_region(e.x, e.y) == "cell":
@@ -3532,7 +4235,7 @@ def main():
             try:
                 copiados, omitidos = agregar_mods(carpeta, rutas)
             except OSError as e:
-                messagebox.showerror("Mods", f"No se pudo usar la carpeta de mods:\n{e}", parent=ventana)
+                messagebox.showerror("Mods", f"No se pudo usar la carpeta de mods:\n{e}")
                 return
             cargar(set(copiados))
             if omitidos:
@@ -3547,7 +4250,7 @@ def main():
             lista = "\n".join("•  " + m["nombre"] for m in ms[:8]) + (f"\n…y {len(ms) - 8} más" if len(ms) > 8 else "")
             if not messagebox.askyesno("Eliminar mods", f"¿Eliminar {len(ms)} mod(s) de este perfil?\n\n{lista}\n\n"
                                        "El archivo se borra de la carpeta y no se puede deshacer.",
-                                       icon="warning", default="no", parent=ventana):
+                                       icon="warning", default="no"):
                 return
             fallos = []
             for m in ms:
@@ -3557,7 +4260,7 @@ def main():
                     fallos.append(f"{m['archivo']}: {e}")
             cargar()
             if fallos:
-                messagebox.showwarning("Mods", "No se pudo eliminar:\n" + "\n".join(fallos[:8]), parent=ventana)
+                messagebox.showwarning("Mods", "No se pudo eliminar:\n" + "\n".join(fallos[:8]))
 
         def volver():
             atajos.update(previos)
@@ -3584,26 +4287,22 @@ def main():
         atajos["enter"] = atajos["esc"] = None
 
     def msg_error(e):
-        return str(e) if isinstance(e, ErrorModpack) else f"Ocurrió un error:\n{e}"
+        return str(e) if isinstance(e, ErrorModpack) else f"Ocurrió un error:\n{explicar_error(e)}"
 
     def alerta_mods(nombres, creador=False, fallos=()):
-        """Ventana aparte con los mods que no se pudieron encontrar (nombres) y los que se encontraron pero no se
+        """Pantalla con los mods que no se pudieron encontrar (nombres) y los que se encontraron pero no se
         pudieron descargar (fallos, con el motivo). Espera a que se cierre."""
-        top = ventana_modal("Atención", 500, 460)
-        fondo = "#142016"
-        tk.Label(top, text="Atención", font=("Segoe UI", 16, "bold"), bg=fondo, fg=C_AMBAR,
-                 anchor="w").pack(fill="x", padx=24, pady=(18, 0))
-        tk.Label(top, text=("Estos mods no fueron posibles de encontrar:" if nombres else
-                            "Estos mods se encontraron, pero no se pudieron descargar:"), font=("Segoe UI", 10),
-                 bg=fondo, fg="white", anchor="w").pack(fill="x", padx=24, pady=(4, 8))
-        marco = tk.Frame(top, bg=C_BORDE)
-        marco.pack(fill="both", expand=True, padx=24)
-        cuadro = tk.Text(marco, font=("Segoe UI", 10), bg=C_CAMPO, fg="white", relief="flat", bd=0, wrap="word",
-                         padx=10, pady=8, cursor="arrow", height=8)
-        sb = ttk.Scrollbar(marco, orient="vertical", command=cuadro.yview, style="Pipo.Vertical.TScrollbar")
+        panel, x0, y0, _t = nuevo_panel(520, 450)
+        panel.create_text(x0 + 24, y0 + 36, text="Atención", anchor="w", font=("Segoe UI", 16, "bold"), fill=C_AMBAR)
+        panel.create_text(x0 + 24, y0 + 66, anchor="w", font=("Segoe UI", 10), fill="white",
+                          text=("Estos mods no fueron posibles de encontrar:" if nombres else
+                                "Estos mods se encontraron, pero no se pudieron descargar:"))
+        cuadro = tk.Text(panel, font=("Segoe UI", 10), bg=C_CAMPO, fg="white", relief="flat", bd=0, wrap="word",
+                         padx=10, pady=8, cursor="arrow")
+        sb = ttk.Scrollbar(panel, orient="vertical", command=cuadro.yview, style="Pipo.Vertical.TScrollbar")
         cuadro.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y", padx=(0, 1), pady=1)
-        cuadro.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+        colocar(cuadro, x0, y0, 24, 86, 456, 214)
+        colocar(sb, x0, y0, 482, 86, 14, 214)
         texto_l = "\n".join("•  " + n for n in nombres)
         if fallos:
             texto_l += ("\n\n" if nombres else "") + ("Se encontraron, pero no se pudieron descargar:\n" if nombres else "") \
@@ -3614,14 +4313,26 @@ def main():
                "pasárselos por otro medio." if creador else
                "Contactá con el creador del modpack, enviale esto como captura para que pueda ayudarte."
                + (" Los que no se pudieron descargar se reintentan solos la próxima vez que juegues." if fallos else ""))
-        tk.Label(top, text=pie, font=("Segoe UI", 8), bg=fondo, fg="#7d8f7d", anchor="w", justify="left",
-                 wraplength=450).pack(fill="x", padx=24, pady=(8, 0))
-        boton(top, "Entendido", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), top.destroy,
-              fg="#0c1a0c").pack(pady=14, ipadx=26, ipady=4)
-        top.protocol("WM_DELETE_WINDOW", top.destroy)
-        top.bind("<Escape>", lambda _e: top.destroy())
-        abrir_modal(top)
-        ventana.wait_window(top)
+        panel.create_text(x0 + 24, y0 + 312, text=pie, anchor="nw", width=472, font=("Segoe UI", 8), fill="#7d8f7d")
+        var = tk.IntVar(value=0)
+        previos = dict(atajos)
+
+        def cerrar():
+            if var.get() == 0:
+                var.set(1)
+        colocar(boton(panel, "Entendido", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), cerrar, fg="#0c1a0c"),
+                x0, y0, 190, 392, 140, 36)
+        atajos["enter"] = atajos["esc"] = cerrar
+        panel.bind("<Destroy>", lambda e: e.widget is panel and var.get() == 0 and var.set(1))
+        panel.focus_set()
+        try:
+            ventana.wait_variable(var)
+        except tk.TclError as _err:
+            anotar_error("main.alerta_mods", _err)
+            return
+        if panel.winfo_exists():
+            panel.destroy()
+            atajos.update(previos)
 
     def texto_cambios(c):
         def bloque(titulo_b, lista):
@@ -3643,7 +4354,7 @@ def main():
 
         def fin(salida):
             if "error" in salida:
-                messagebox.showerror("Modpack", msg_error(salida["error"]), parent=ventana)
+                messagebox.showerror("Modpack", msg_error(salida["error"]))
             al_terminar(salida.get("res"))
         correr_trabajo(job, fin)
 
@@ -3651,7 +4362,7 @@ def main():
         """Publica el modpack (con progreso). luego(resultado|None) al terminar; muestra la alerta de mods no encontrados."""
         def fin(salida):
             if salida.get("cancelado"):
-                messagebox.showinfo("Modpack", "Se canceló: el modpack no se publicó.", parent=ventana)
+                messagebox.showinfo("Modpack", "Se canceló: el modpack no se publicó.")
                 if luego:
                     luego(None)
                 return
@@ -3699,8 +4410,8 @@ def main():
                                     parent=ventana)
                 return
             if "error" in salida:
-                messagebox.showerror("Modpack", msg_error(salida["error"]), parent=ventana)
-                if luego and messagebox.askyesno("Modpack", "¿Jugar de todos modos?", parent=ventana):
+                messagebox.showerror("Modpack", msg_error(salida["error"]))
+                if luego and messagebox.askyesno("Modpack", "¿Jugar de todos modos?"):
                     luego()
                 return
             r = salida["res"]
@@ -3710,10 +4421,10 @@ def main():
                 estado["inactivos_avisados"].add(pid)
                 messagebox.showwarning("Modpack", f"El creador de este modpack no abre el launcher hace {dias} días.\n\n"
                                        "Si pasan 90 días sin actividad, el modpack se elimina solo. Tus mods actuales "
-                                       "no se pierden.", parent=ventana)
+                                       "no se pierden.")
             if est == "sin_conexion":
                 if manual:
-                    messagebox.showwarning("Modpack", r["mensaje"], parent=ventana)
+                    messagebox.showwarning("Modpack", r["mensaje"])
                 else:
                     estado["aviso"] = "Sin conexión con el modpack: se juega con los mods actuales."
                     cambiar_texto(linea, estado["aviso"])
@@ -3723,7 +4434,7 @@ def main():
                 seguir()
             elif est == "al_dia":
                 if manual:
-                    messagebox.showinfo("Modpack", "Tu perfil ya está al día con el modpack.", parent=ventana)
+                    messagebox.showinfo("Modpack", "Tu perfil ya está al día con el modpack.")
                 seguir()
             elif est == "actualizado":
                 aplicar_sync(pid, r, luego, manual)
@@ -3748,13 +4459,13 @@ def main():
             cambios.update(version=m["version"], loader=m["loader"])
         actualizar_perfil(pid, **cambios)
         refrescar_lista(seleccion=pid)
-        fallos = [f"{n}  —  {r.get('motivos', {}).get(n) or 'error de descarga'}" for n in r["errores"]]
+        fallos = [f"{n}  —  {explicar_error(r.get('motivos', {}).get(n) or 'error de descarga')}" for n in r["errores"]]
         if avisar or fallos:
             alerta_mods(avisar, fallos=fallos)
         if cambio_version:
             messagebox.showinfo("Modpack", f"El modpack «{m['nombre']}» usa Minecraft {m['version']}"
                                 + (f" con {m['loader']['tipo'].capitalize()}" if m["loader"] else "")
-                                + ".\nTu perfil se actualizó a esa versión.", parent=ventana)
+                                + ".\nTu perfil se actualizó a esa versión.")
         resumen = (f"Modpack «{m['nombre']}» al día.\n\n  •  Mods descargados o actualizados: {r['descargados']}\n"
                    f"  •  Mods quitados: {len(r['borrados'])}")
         if luego:
@@ -3766,7 +4477,7 @@ def main():
         elif manual:
             extra = ("\n\nTocá «DESCARGAR Y JUGAR» para instalar la versión del modpack."
                      if cambio_version and (perfil_actual() or {}).get("version") in estado["no_inst"] else "")
-            messagebox.showinfo("Modpack", resumen + extra, parent=ventana)
+            messagebox.showinfo("Modpack", resumen + extra)
 
     def antes_de_jugar(siguiente):
         """Antes de arrancar: si el perfil está conectado a un modpack lo actualiza; si es el creador y hay cambios sin
@@ -3788,7 +4499,7 @@ def main():
                     "Hiciste cambios en los mods de tu modpack que todavía no están publicados:\n\n"
                     f"{texto_cambios(c)}\n\n¿Publicarlos para los usuarios conectados?\n\n"
                     "Sí = publicar y jugar\nNo = jugar sin publicar (te lo vuelvo a preguntar la próxima vez)\n"
-                    "Cancelar = no jugar", parent=ventana)
+                    "Cancelar = no jugar")
                 if r is None:
                     return
                 if r:
@@ -3826,7 +4537,8 @@ def main():
                 except ErrorModpack as e:
                     if e.http == 404 and e.servidor:
                         perdidos_c.append(p["id"])
-                except Exception:
+                except Exception as _err:
+                    anotar_error("main.revisar_modpacks_al_abrir.hilo", _err)
                     pass
             r["pend"], r["perdidos"], r["perdidos_c"], r["fin"] = pend, perdidos, perdidos_c, True
         threading.Thread(target=hilo, daemon=True).start()
@@ -3844,7 +4556,7 @@ def main():
                         "Modpack eliminado", f"El modpack «{p['modpack'].get('nombre', '')}» de tu perfil «{p['nombre']}» ya no "
                         "existe en el servidor (los modpacks se eliminan solos si el creador pasa 90 días sin abrir el "
                         "launcher).\n\nPodés crear uno nuevo desde «Gestión de mods → Crear modpack»; los usuarios "
-                        "tendrán que conectarse con el código nuevo.", parent=ventana)
+                        "tendrán que conectarse con el código nuevo.")
                     actualizar_perfil(pid, modpack=None)
                     refrescar_lista(seleccion=pid)
             if r["pend"]:
@@ -3897,10 +4609,10 @@ def main():
                 if c is None:
                     return
                 if not hay_cambios(c):
-                    messagebox.showinfo("Modpack", "No hay cambios sin publicar: el modpack está al día.", parent=ventana)
+                    messagebox.showinfo("Modpack", "No hay cambios sin publicar: el modpack está al día.")
                     return
                 if messagebox.askyesno("Publicar cambios", "Estos cambios todavía no están publicados:\n\n"
-                                       f"{texto_cambios(c)}\n\n¿Publicarlos para los usuarios conectados?", parent=ventana):
+                                       f"{texto_cambios(c)}\n\n¿Publicarlos para los usuarios conectados?"):
                     publicar_ui(pid, luego=lambda r: dialogo_modpack(pid) if r else None)
 
         def dejar_de_compartir():
@@ -3929,18 +4641,18 @@ def main():
                     return
                 if "err" in r:
                     lbl.configure(text="")
-                    messagebox.showerror("Modpack", msg_error(r["err"]), parent=ventana)
+                    messagebox.showerror("Modpack", msg_error(r["err"]))
                     return
                 actualizar_perfil(pid, modpack=None)
                 refrescar_lista(seleccion=pid)
                 cerrar_paneles()
-                messagebox.showinfo("Modpack", "El modpack se eliminó.", parent=ventana)
+                messagebox.showinfo("Modpack", "El modpack se eliminó.")
             esperar()
 
         def desconectar():
             if not messagebox.askyesno(
                     "Desconectar", "¿Desconectar este perfil del modpack?\n\nLos mods que ya están en la carpeta se quedan "
-                    "tal cual; solo dejan de actualizarse solos.", parent=ventana):
+                    "tal cual; solo dejan de actualizarse solos."):
                 return
             actualizar_perfil(pid, modpack=None)
             refrescar_lista(seleccion=pid)
@@ -4079,7 +4791,7 @@ def main():
                       "  •  Cuando el creador cambie algo, se actualiza solo antes de jugar."]
             if m["version"] != p["version"]:
                 lineas.append(f"  •  Este perfil cambia a la versión {m['version']}.")
-            if not messagebox.askyesno("Utilizar modpack", "\n".join(lineas) + "\n\n¿Conectar este perfil?", parent=ventana):
+            if not messagebox.askyesno("Utilizar modpack", "\n".join(lineas) + "\n\n¿Conectar este perfil?"):
                 return
             actualizar_perfil(pid, modpack={"rol": "usuario", "codigo": codigo, "nombre": m["nombre"], "rev": 0,
                                             "archivos": {}})
@@ -4089,7 +4801,8 @@ def main():
         def pegar(_e=None):
             try:
                 var.set(ventana.clipboard_get().strip())
-            except tk.TclError:
+            except tk.TclError as _err:
+                anotar_error("main.dialogo_usar_modpack.pegar", _err)
                 pass
         colocar(boton(panel, "CONECTAR", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), conectar, fg="#0c1a0c"),
                 x0, y0, 24, 262, 160, 38)
@@ -4154,17 +4867,18 @@ def main():
             dialogo_sesion()
 
     def dialogo_sesion(al_terminar=None):
-        top = ventana_modal("Iniciar sesión con Microsoft", 440, 350)
+        panel, x0, y0, _t = nuevo_panel(460, 370)
+        fondo = "#142016"
         cancelado = threading.Event()
         r = {"d": None, "ses": None, "err": None, "fin": False, "fase": "codigo"}
-        tk.Label(top, text="INICIAR SESIÓN CON MICROSOFT", font=("Segoe UI", 12, "bold"), bg="#142016",
-                 fg="white").pack(pady=(18, 4))
-        lbl_info = tk.Label(top, text="Pidiendo el código a Microsoft…", font=("Segoe UI", 10), bg="#142016",
-                            fg=C_GRIS, wraplength=390, justify="center")
-        lbl_info.pack(pady=(0, 6))
+        panel.create_text(x0 + 230, y0 + 38, text="INICIAR SESIÓN CON MICROSOFT", font=("Segoe UI", 12, "bold"),
+                          fill="white")
+        lbl_info = tk.Label(panel, text="Pidiendo el código a Microsoft…", font=("Segoe UI", 10), bg=fondo,
+                            fg=C_GRIS, wraplength=410, justify="center")
+        panel.create_window(x0 + 230, y0 + 86, window=lbl_info, width=420, height=44)
         # El código va en una caja tipo «bloque de código» (se puede seleccionar) con su botón de copiar
-        caja = tk.Frame(top, bg="#0b120b", highlightthickness=1, highlightbackground=C_BORDE)
-        caja.pack(pady=(6, 4))
+        caja = tk.Frame(panel, bg="#0b120b", highlightthickness=1, highlightbackground=C_BORDE)
+        panel.create_window(x0 + 230, y0 + 158, window=caja)
         var_codigo = tk.StringVar(value="")
         ent_codigo = tk.Entry(caja, textvariable=var_codigo, font=("Consolas", 26, "bold"), width=11, justify="center",
                               state="readonly", readonlybackground="#0b120b", fg=C_VERDE, relief="flat", bd=0,
@@ -4179,17 +4893,17 @@ def main():
             if not cod:
                 return
             try:
-                top.clipboard_clear()
-                top.clipboard_append(cod)
-                top.update()  # que el portapapeles quede disponible
-            except tk.TclError:
-                pass
+                ventana.clipboard_clear()
+                ventana.clipboard_append(cod)
+                ventana.update()  # que el portapapeles quede disponible
+            except tk.TclError as _err:
+                anotar_error("main.dialogo_sesion.copiar_codigo", _err)
             btn_copiar.configure(text="¡COPIADO!")
-            top.after(1500, lambda: btn_copiar.winfo_exists() and btn_copiar.configure(text="COPIAR"))
-        lbl_pasos = tk.Label(top, text="", font=("Segoe UI", 9), bg="#142016", fg=C_GRIS, wraplength=390, justify="center")
-        lbl_pasos.pack()
-        fila_b = tk.Frame(top, bg="#142016")
-        fila_b.pack(pady=(14, 0))
+            ventana.after(1500, lambda: btn_copiar.winfo_exists() and btn_copiar.configure(text="COPIAR"))
+        lbl_pasos = tk.Label(panel, text="", font=("Segoe UI", 9), bg=fondo, fg=C_GRIS, wraplength=410, justify="center")
+        panel.create_window(x0 + 230, y0 + 232, window=lbl_pasos, width=420, height=48)
+        fila_b = tk.Frame(panel, bg=fondo)
+        panel.create_window(x0 + 230, y0 + 316, window=fila_b)
         btn_abrir = boton(fila_b, "ABRIR PÁGINA", C_VERDE, C_VERDE_H, ("Segoe UI", 11, "bold"), lambda: abrir_pagina(),
                           fg="#0c1a0c")
         btn_abrir.pack(side="left", padx=5, ipadx=8, ipady=5)
@@ -4205,7 +4919,9 @@ def main():
 
         def cerrar():
             cancelado.set()
-            top.destroy()
+            if panel.winfo_exists():
+                panel.destroy()
+            atajos["enter"] = atajos["esc"] = None
 
         def hilo():
             try:
@@ -4218,19 +4934,21 @@ def main():
             except ErrorMicrosoft as e:
                 r["err"] = str(e)
             except Exception as e:
+                anotar_error("main.dialogo_sesion.hilo", e)
                 r["err"] = f"Error inesperado: {e}"
             r["fin"] = True
         threading.Thread(target=hilo, daemon=True).start()
 
         def sondear():
-            if not top.winfo_exists():
+            if not panel.winfo_exists():
+                cancelado.set()   # la pantalla se cerró (Escape u otra pantalla): se deja de esperar el inicio de sesión
                 return
             d = r["d"]
             if d and not var_codigo.get() and not r["fin"]:
                 var_codigo.set(d["user_code"])
                 btn_copiar.configure(state="normal")
                 lbl_info.configure(text="Abrí la página, escribí este código e iniciá sesión con tu cuenta de Minecraft.")
-                lbl_pasos.configure(text="Copiá el código, pegalo en la página de Microsoft («Abrir página» también lo copia).\nEsta ventana espera hasta que termines.")
+                lbl_pasos.configure(text="Copiá el código, pegalo en la página de Microsoft («Abrir página» también lo copia).\nEsta pantalla espera hasta que termines.")
                 btn_abrir.configure(state="normal")
             if r["fase"] == "cuenta" and not r["fin"]:
                 var_codigo.set("")
@@ -4239,23 +4957,22 @@ def main():
                 lbl_info.configure(text="Verificando tu cuenta de Minecraft…")
                 lbl_pasos.configure(text="")
             if not r["fin"]:
-                top.after(250, sondear)
+                ventana.after(250, sondear)
                 return
             if r["err"]:
                 if not cancelado.is_set():
-                    messagebox.showerror("Iniciar sesión", r["err"], parent=top)
-                    top.destroy()
+                    messagebox.showerror("Iniciar sesión", r["err"])
+                    cerrar()
                 return
             ses = r["ses"]
             estado["cuenta"] = datos_cuenta(ses)
             estado["sesion"] = ses
-            top.destroy()
+            cerrar()
             mostrar_cuenta()
             if al_terminar:
                 al_terminar()
         sondear()
-        top.protocol("WM_DELETE_WINDOW", cerrar)
-        abrir_modal(top)
+        atajos["enter"], atajos["esc"] = None, cerrar
 
     # ----- trabajos en segundo plano con progreso dentro de la ventana -----
     def bloquear(si):
@@ -4265,6 +4982,10 @@ def main():
         btn_login.configure(state="disabled" if si else "normal")
         if si:
             btn_editar.configure(state="disabled")
+        if si:
+            discord.poner("Preparando el juego", "Descargando archivos", t_launcher)
+        else:
+            discord_menu()
         canvas.itemconfigure(win_barra, state="normal" if si else "hidden")
         canvas.itemconfigure(win_cancelar, state="normal" if si else "hidden")
         if si:
@@ -4336,8 +5057,8 @@ def main():
             return True
         if "error" in salida:
             e = salida["error"]
-            msg = ("No se pudo conectar con los servidores de Mojang.\nRevisá tu conexión a internet."
-                   if isinstance(e, ErrorRed) else f"Ocurrió un error:\n{e}")
+            msg = (f"No se pudo conectar con los servidores de Mojang.\n{explicar_error(e.causa) if e.causa else ''}"
+                   if isinstance(e, ErrorRed) else f"Ocurrió un error:\n{explicar_error(e)}")
             if messagebox.askretrycancel("No se pudo completar", msg + "\n\n¿Reintentar?"):
                 reintentar()
             return True
@@ -4345,7 +5066,8 @@ def main():
         if errores:
             if messagebox.askretrycancel(
                     "Descarga incompleta",
-                    f"No se pudieron descargar {len(errores)} archivos.\nRevisá tu conexión a internet.\n\n¿Reintentar?"):
+                    f"No se pudieron descargar {len(errores)} archivos.\n"
+                    f"{explicar_error(salida['res'].get('motivo') or '') or 'Revisá tu conexión a internet.'}\n\n¿Reintentar?"):
                 reintentar()
             return True
         return False
@@ -4380,7 +5102,8 @@ def main():
                     actualizar_perfil(perfil["id"], version=real)
                     cfg["version"] = real
                     guardar_config(cfg)
-                except OSError:
+                except OSError as _err:
+                    anotar_error("main.descargar_y_lanzar.fin", _err)
                     pass
             aplicar_resultado(salida, perfil["id"])
             if problema(salida, descargar_y_lanzar):
@@ -4564,7 +5287,8 @@ def main():
             if dir_juego:
                 try:
                     registrar_uso(perfil["id"])
-                except OSError:
+                except OSError as _err:
+                    anotar_error("main._lanzar", _err)
                     pass
         except Exception as e:
             log(traceback.format_exc(), "ERROR")
@@ -4572,8 +5296,34 @@ def main():
             messagebox.showerror("Error al lanzar", str(e))
             return
 
-        if registro is None:  # sin logs: el launcher se cierra y el juego sigue solo
-            ventana.destroy()
+        # Discord: «Jugando 1.20.1 (Fabric)» + menú / mundo individual / servidor (nombre y jugadores)
+        carpeta_log_juego = dir_juego or carpeta_minecraft
+        vigia = VigiaJuego(os.path.join(carpeta_log_juego, "logs", "latest.log"),
+                           os.path.join(carpeta_log_juego, "servers.dat"), time.time())
+        l_perfil = loader_de_perfil(perfil)
+        titulo_juego = f"Jugando {vid}" if not l_perfil else f"Jugando {l_perfil['mc']} ({l_perfil['tipo'].capitalize()})"
+        t_juego = int(time.time())
+
+        def presencia_juego():
+            if cfg.get("discord", True):
+                vigia.tick()
+                discord.poner(titulo_juego, vigia.texto(), t_juego)
+        presencia_juego()
+
+        if registro is None:
+            if not cfg.get("discord", True):  # sin logs ni Discord: el launcher se cierra y el juego sigue solo
+                ventana.destroy()
+                return
+            # sin logs pero con Discord: el launcher queda oculto (solo para mantener la presencia) hasta que cierre el juego
+            ventana.withdraw()
+
+            def vigilar_presencia():
+                if proc.poll() is None:
+                    presencia_juego()
+                    ventana.after(1000, vigilar_presencia)
+                else:
+                    ventana.destroy()
+            vigilar_presencia()
             return
 
         # Con logs: el launcher queda oculto leyendo la salida del juego y se cierra cuando el juego termina
@@ -4582,14 +5332,74 @@ def main():
         def vigilar():
             codigo = proc.poll()
             if codigo is None:
+                presencia_juego()
                 ventana.after(1000, vigilar)
                 return
             if hilo:
                 hilo.join(timeout=5)
             registro.info(f"Minecraft se cerró (código de salida: {codigo})")
             registro.cerrar()
+            if codigo not in (0, None):
+                discord_menu()
+                aviso_crash(codigo, perfil, dir_juego)   # el launcher queda abierto para ver qué pasó
+                return
             ventana.destroy()
         vigilar()
+
+    def abrir_archivo(ruta):
+        try:
+            if os.name == "nt":
+                os.startfile(ruta)
+            else:
+                subprocess.Popen(["xdg-open", ruta])
+        except Exception as e:
+            messagebox.showerror("Abrir", f"No se pudo abrir:\n{explicar_error(e)}")
+
+    def copiar_diagnostico(codigo=None, perfil=None, avisar=True):
+        texto = armar_diagnostico(perfil or perfil_actual(), cfg, total_ram, ram_max, codigo)
+        ventana.clipboard_clear()
+        ventana.clipboard_append(texto)
+        if avisar:
+            messagebox.showinfo("Diagnóstico copiado", "Copié el diagnóstico al portapapeles.\n\nPegalo en el mensaje "
+                                "cuando pidas ayuda (no incluye contraseñas ni tokens).")
+
+    def aviso_crash(codigo, perfil, dir_juego):
+        """Minecraft terminó con error: se vuelve a mostrar el launcher con una pista y atajos para pedir ayuda."""
+        ventana.deiconify()
+        ventana.lift()
+        pista = pista_de_crash(cola_de_archivo(ruta_latest, 400))
+        reportes = os.path.join(dir_juego or carpeta_minecraft, "crash-reports")
+        panel, x0, y0, _t = nuevo_panel(600, 350)
+        panel.create_text(x0 + 24, y0 + 34, text="MINECRAFT SE CERRÓ INESPERADAMENTE", anchor="w",
+                          font=("Segoe UI", 14, "bold"), fill=C_AMBAR)
+        panel.create_text(x0 + 24, y0 + 60, anchor="w", font=("Segoe UI", 9), fill=C_GRIS,
+                          text=f"Perfil «{perfil['nombre']}»  ·  {perfil['version']}  ·  código de salida {codigo}")
+        panel.create_text(x0 + 24, y0 + 90, anchor="nw", width=552, font=("Segoe UI", 10), fill="white",
+                          text=pista or "Suele deberse a un mod incompatible, a poca memoria (RAM), a Java o a los "
+                                        "drivers de video.")
+        panel.create_text(x0 + 24, y0 + 168, anchor="nw", width=552, font=("Segoe UI", 9), fill="#7d8f7d",
+                          text="Si pedís ayuda, copiá el diagnóstico y pegalo en tu mensaje: incluye tu versión, el "
+                               "perfil y el final del registro (sin contraseñas ni tokens).")
+
+        def volver():
+            atajos["enter"] = atajos["esc"] = None
+            panel.destroy()
+
+        def cerrar_todo():
+            ventana.destroy()
+
+        colocar(boton(panel, "COPIAR DIAGNÓSTICO", C_VERDE, C_VERDE_H, ("Segoe UI", 10, "bold"),
+                      lambda: copiar_diagnostico(codigo, perfil), fg="#0c1a0c"), x0, y0, 24, 224, 270, 36)
+        colocar(boton(panel, "Abrir registro del juego", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10),
+                      lambda: abrir_archivo(ruta_latest)), x0, y0, 306, 224, 270, 36)
+        if os.path.isdir(reportes):
+            colocar(boton(panel, "Abrir carpeta crash-reports", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10),
+                          lambda: abrir_carpeta(reportes)), x0, y0, 24, 270, 270, 32)
+        colocar(boton(panel, "Volver al launcher", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), volver),
+                x0, y0, 306, 270, 130, 32)
+        colocar(boton(panel, "Cerrar", "#6e2a2a", "#8e3a3a", ("Segoe UI", 10), cerrar_todo),
+                x0, y0, 446, 270, 130, 32)
+        atajos["enter"], atajos["esc"] = lambda: copiar_diagnostico(codigo, perfil), volver
 
     # ----- preparación inicial y verificación -----
     def preparar():
@@ -4673,12 +5483,13 @@ def main():
     # ----- configuración (en la misma ventana, encima de la principal) -----
     panel_cfg = tk.Canvas(ventana, width=W, height=H, highlightthickness=0, bg="#0c160c")
     panel_cfg.create_image(0, 0, image=ventana.fondo_config, anchor="nw")
-    DY = (H - 450) // 2   # el diseño original era de 800x450: se baja todo para centrarlo
-    CX1, CX2, CY1, CY2 = W // 2 - 180, W // 2 + 180, 44 + DY, 420 + DY
+    DY = (H - 422) // 2 - 44   # el diseño original era de 800x450: se baja todo para centrarlo
+    CX1, CX2, CY1, CY2 = W // 2 - 180, W // 2 + 180, 44 + DY, 466 + DY
     panel_cfg.create_rectangle(CX1, CY1, CX2, CY2, fill="#142016", outline=C_BORDE, width=2)
     panel_cfg.create_rectangle(CX1, CY1, CX2, CY1 + 4, fill=C_VERDE, outline=C_VERDE)
     var_ram = tk.StringVar()
     var_logs = tk.BooleanVar()
+    var_discord = tk.BooleanVar()
     en_config = [False]
 
     def texto_p(yy, s, fuente, color="white"):
@@ -4692,14 +5503,20 @@ def main():
                       highlightbackground=C_BORDE, highlightcolor=C_VERDE)
     panel_cfg.create_window(W // 2, 136 + DY, window=spin, width=90, height=32)
     texto_p(163, f"Tu PC tiene {total_ram} GB · máximo permitido: {ram_max} GB", ("Segoe UI", 8), "#6f826f")
-    chk = tk.Checkbutton(panel_cfg, text="Generar logs (Launcher + Juego)", variable=var_logs,
+    chk = tk.Checkbutton(panel_cfg, text="Generar logs y avisar si el juego falla", variable=var_logs,
                          font=("Segoe UI", 10), bg="#142016", fg="white", activebackground="#142016",
                          activeforeground="white", selectcolor=C_CAMPO, cursor="hand2", bd=0,
                          highlightthickness=0)
     panel_cfg.create_window(W // 2, 192 + DY, window=chk)
     texto_p(213, "Se guardan en .minecraft\\Pipolauncher\\logs", ("Segoe UI", 8), "#6f826f")
-    texto_p(243, "Cada perfil tiene su propia carpeta de juego", ("Segoe UI", 9, "bold"), C_GRIS)
-    texto_p(264, "Mods, config, mundos y opciones separados · se editan con ✎", ("Segoe UI", 8), "#6f826f")
+    chk_d = tk.Checkbutton(panel_cfg, text="Mostrar mi actividad en Discord", variable=var_discord,
+                           font=("Segoe UI", 10), bg="#142016", fg="white", activebackground="#142016",
+                           activeforeground="white", selectcolor=C_CAMPO, cursor="hand2", bd=0,
+                           highlightthickness=0)
+    panel_cfg.create_window(W // 2, 244 + DY, window=chk_d)
+    texto_p(265, "Menú, versión y servidor (nunca la IP)", ("Segoe UI", 8), "#6f826f")
+    texto_p(294, "Cada perfil tiene su propia carpeta de juego", ("Segoe UI", 9, "bold"), C_GRIS)
+    texto_p(314, "Mods, config, mundos y opciones separados · se editan con ✎", ("Segoe UI", 8), "#6f826f")
 
     def aplicar():
         try:
@@ -4711,7 +5528,9 @@ def main():
             return False
         cfg["ram"] = v
         cfg["logs"] = bool(var_logs.get())
+        cfg["discord"] = bool(var_discord.get())
         guardar_config(cfg)
+        discord.despertar()   # aplica el cambio de la casilla enseguida
         return True
 
     def guardar():
@@ -4738,19 +5557,19 @@ def main():
         except Exception as e:
             messagebox.showerror("Carpeta del perfil", f"No se pudo abrir la carpeta:\n{e}")
 
-    panel_cfg.create_window(W // 2, 306 + DY, width=220, height=40,
+    panel_cfg.create_window(W // 2, 354 + DY, width=220, height=40,
                             window=boton(panel_cfg, "GUARDAR", C_VERDE, C_VERDE_H, ("Segoe UI", 12, "bold"),
                                          guardar, fg="#0c1a0c"))
-    panel_cfg.create_window(W // 2, 348 + DY, width=220, height=30,
-                            window=boton(panel_cfg, "Abrir carpeta del perfil", "#2a3d2a", "#3a5a3a",
-                                         ("Segoe UI", 10), abrir_perfil))
-    panel_cfg.create_window(W // 2, 386 + DY, width=220, height=30,
-                            window=boton(panel_cfg, "Verificar archivos", "#2a3d2a", "#3a5a3a",
-                                         ("Segoe UI", 10), verificar))
+    for fila_y, par in ((396, (("Carpeta del perfil", abrir_perfil), ("Copiar diagnóstico", copiar_diagnostico))),
+                        (434, (("Verificar archivos", verificar), ("Carpeta de logs", lambda: abrir_carpeta(carpeta_logs))))):
+        for dx, (texto_b, cmd_b) in zip((-88, 88), par):
+            panel_cfg.create_window(W // 2 + dx, fila_y + DY, width=170, height=30,
+                                    window=boton(panel_cfg, texto_b, "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), cmd_b))
 
     def mostrar_config():
         var_ram.set(str(cfg["ram"]))
         var_logs.set(cfg["logs"])
+        var_discord.set(cfg.get("discord", True))
         panel_cfg.place(x=0, y=0)
         en_config[0] = True
         btn_cfg.configure(text="⌂")  # casa: vuelve a la pantalla principal sin guardar
@@ -4779,47 +5598,34 @@ def main():
 
     # ----- aviso de actualización del launcher -----
     def mostrar_actualizacion(info, al_terminar=None):
-        """Ventana de actualización. 'al_terminar' se llama cuando se cierra SIN actualizar (más tarde)."""
-        top = tk.Toplevel(ventana)
-        top.title("Actualización disponible")
-        top.configure(bg="#142016")
-        top.resizable(False, False)
-        try:
-            top.iconbitmap(ruta_recurso("icono.ico"))
-        except Exception:
-            pass
+        """Pantalla de actualización. 'al_terminar' se llama cuando se cierra SIN actualizar (más tarde)."""
         AW, AH = 460, 430
-        top.geometry(f"{AW}x{AH}+{ventana.winfo_x() + (W - AW) // 2}+{ventana.winfo_y() + (H - AH) // 2}")
-        top.transient(ventana)
-        cv = tk.Canvas(top, width=AW, height=AH, highlightthickness=0, bg="#142016")
-        cv.pack()
-        cv.create_rectangle(0, 0, AW, 4, fill=C_VERDE, outline=C_VERDE)
-        cv.create_text(AW // 2, 40, text="ACTUALIZACIÓN DISPONIBLE", font=("Segoe UI", 15, "bold"), fill="white")
-        cv.create_text(AW // 2, 72, text=f"v{VERSION}   →   {info['tag']}" + ("  (pre-release)" if info.get("pre") else ""),
+        cv, x0, y0, _t = nuevo_panel(AW, AH)
+        cx = x0 + AW // 2
+        cv.create_text(cx, y0 + 40, text="ACTUALIZACIÓN DISPONIBLE", font=("Segoe UI", 15, "bold"), fill="white")
+        cv.create_text(cx, y0 + 72, text=f"v{VERSION}   →   {info['tag']}" + ("  (pre-release)" if info.get("pre") else ""),
                        font=("Segoe UI", 12, "bold"), fill=C_VERDE)
-        cv.create_text(AW // 2, 100, text="Hay una nueva versión de PipoLauncher.", font=("Segoe UI", 9),
+        cv.create_text(cx, y0 + 100, text="Hay una nueva versión de PipoLauncher.", font=("Segoe UI", 9),
                        fill=C_GRIS)
 
         caja = tk.Text(cv, font=("Segoe UI", 9), bg=C_CAMPO, fg="white", relief="flat", wrap="word",
                        highlightthickness=1, highlightbackground=C_BORDE, padx=10, pady=8, cursor="arrow")
         caja.insert("1.0", "Novedades:\n" + (info["notas"] or "Sin notas para esta versión."))
         caja.configure(state="disabled")
-        cv.create_window(AW // 2, 192, window=caja, width=400, height=134)
+        cv.create_window(cx, y0 + 192, window=caja, width=400, height=134)
 
-        msg = cv.create_text(AW // 2, 286, text="", font=("Segoe UI", 9, "bold"), fill=C_GRIS, width=400)
+        msg = cv.create_text(cx, y0 + 286, text="", font=("Segoe UI", 9, "bold"), fill=C_GRIS, width=400)
         barra = ttk.Progressbar(cv, style="Pipo.Horizontal.TProgressbar", mode="determinate", maximum=100)
-        id_barra = cv.create_window(AW // 2, 312, window=barra, width=400, height=14, state="hidden")
+        id_barra = cv.create_window(cx, y0 + 312, window=barra, width=400, height=14, state="hidden")
 
         auto = puede_autoactualizar(info)
         d = {"ocupado": False, "cancelar": threading.Event(), "p": {"hecho": 0, "total": 0, "fin": False,
                                                                      "error": None, "ruta": None}}
 
         def cerrar():
-            try:
-                top.grab_release()
-            except tk.TclError:
-                pass
-            top.destroy()
+            atajos["enter"] = atajos["esc"] = None
+            if cv.winfo_exists():
+                cv.destroy()
             if al_terminar:
                 al_terminar()
 
@@ -4838,7 +5644,7 @@ def main():
             btn_tarde.configure(state="normal", text="Quizás más tarde")
 
         def sondear():
-            if not top.winfo_exists():
+            if not cv.winfo_exists():
                 return
             p = d["p"]
             if p["total"]:
@@ -4846,7 +5652,7 @@ def main():
                 cv.itemconfigure(msg, text=f"Descargando… {p['hecho'] / 1048576:.1f} / "
                                            f"{p['total'] / 1048576:.1f} MB", fill=C_GRIS)
             if not p["fin"]:
-                top.after(100, sondear)
+                ventana.after(100, sondear)
                 return
             if p["error"] == "cancelado":
                 volver_a_inicio("Descarga cancelada.")
@@ -4858,10 +5664,11 @@ def main():
                 try:
                     aplicar_actualizacion(p["ruta"])
                 except Exception as e:
+                    anotar_error("main.mostrar_actualizacion.sondear", e)
                     volver_a_inicio(f"No se pudo instalar: {e}", "#e07070")
                     btn_act.configure(text="REINTENTAR")
                     return
-                top.after(400, ventana.destroy)
+                ventana.after(400, ventana.destroy)
 
         def trabajo():
             p = d["p"]
@@ -4870,17 +5677,20 @@ def main():
             except InterruptedError:
                 p["error"] = "cancelado"
             except Exception as e:
+                anotar_error("main.mostrar_actualizacion.trabajo", e)
                 p["error"] = str(e) or e.__class__.__name__
             p["fin"] = True
 
         def actualizar():
+            if d["ocupado"]:
+                return
             if not auto:  # .py, carpeta sin permiso o release sin .exe: se abre la página de descarga
                 webbrowser.open(info["pagina"])
                 cerrar()
                 return
             if estado["inst"] is not None:
                 messagebox.showwarning("Descarga en curso", "Hay una descarga del juego en curso.\n"
-                                       "Esperá a que termine para actualizar el launcher.", parent=top)
+                                       "Esperá a que termine para actualizar el launcher.")
                 return
             d["ocupado"] = True
             d["cancelar"].clear()
@@ -4895,18 +5705,14 @@ def main():
 
         btn_act = boton(cv, "ACTUALIZAR AHORA" if auto else "ABRIR DESCARGA", C_VERDE, C_VERDE_H,
                         ("Segoe UI", 12, "bold"), actualizar, fg="#0c1a0c")
-        cv.create_window(AW // 2, 358, width=260, height=40, window=btn_act)
+        cv.create_window(cx, y0 + 358, width=260, height=40, window=btn_act)
         btn_tarde = boton(cv, "Quizás más tarde", "#2a3d2a", "#3a5a3a", ("Segoe UI", 10), mas_tarde)
-        cv.create_window(AW // 2, 404, width=260, height=30, window=btn_tarde)
-        top.protocol("WM_DELETE_WINDOW", mas_tarde)
-        try:
-            top.grab_set()
-        except tk.TclError:
-            pass
-        top.focus_force()
+        cv.create_window(cx, y0 + 404, width=260, height=30, window=btn_tarde)
+        atajos["enter"], atajos["esc"] = actualizar, mas_tarde
 
     def arrancar():
         """Lo que antes corría al abrir: ahora va DESPUÉS de revisar (y, si corresponde, ofrecer) la actualización."""
+        discord_menu()
         mostrar_cuenta()
         refrescar_lista()
         revisar_modpacks_al_abrir()
@@ -4918,21 +5724,13 @@ def main():
     # ----- arranque: antes de mostrar el launcher se revisa el repositorio -----
     # Mientras tanto solo se ve una ventanita «Buscando actualizaciones…». Si hay una versión más nueva se muestra
     # el aviso de actualización (Actualizar ahora / Quizás más tarde) y recién después se habilita el launcher.
-    splash = tk.Toplevel(ventana)
-    splash.overrideredirect(True)
-    splash.configure(bg=C_BORDE)
-    SW, SH = 360, 120
-    splash.geometry(f"{SW}x{SH}+{(ventana.winfo_screenwidth() - SW) // 2}+{(ventana.winfo_screenheight() - SH) // 2}")
-    interior = tk.Frame(splash, bg="#142016")
-    interior.pack(fill="both", expand=True, padx=2, pady=2)
-    tk.Label(interior, text="PIPO LAUNCHER", font=("Segoe UI", 14, "bold"), bg="#142016", fg="white").pack(pady=(18, 0))
-    tk.Label(interior, text="Buscando actualizaciones…", font=("Segoe UI", 10), bg="#142016",
-             fg=C_GRIS).pack(pady=(2, 8))
-    barra_splash = ttk.Progressbar(interior, style="Pipo.Horizontal.TProgressbar", mode="indeterminate", length=280)
-    barra_splash.pack()
+    splash, sx, sy, _t = nuevo_panel(380, 130)
+    splash.create_text(sx + 190, sy + 42, text="PIPO LAUNCHER", font=("Segoe UI", 14, "bold"), fill="white")
+    splash.create_text(sx + 190, sy + 70, text="Buscando actualizaciones…", font=("Segoe UI", 10), fill=C_GRIS)
+    barra_splash = ttk.Progressbar(splash, style="Pipo.Horizontal.TProgressbar", mode="indeterminate", length=300)
+    colocar(barra_splash, sx, sy, 40, 96, 300, 12)
     barra_splash.start(12)
-    splash.attributes("-topmost", True)
-    splash.lift()
+    ventana.deiconify()
 
     hallazgo = {"info": None, "listo": False}
 
@@ -4948,8 +5746,6 @@ def main():
             return
         barra_splash.stop()
         splash.destroy()
-        ventana.deiconify()
-        ventana.update_idletasks()
         if hallazgo["info"]:
             mostrar_actualizacion(hallazgo["info"], arrancar)
         else:
