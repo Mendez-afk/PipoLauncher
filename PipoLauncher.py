@@ -65,7 +65,7 @@ def anotar_error(contexto, e=None):
     try:
         if isinstance(e, FileNotFoundError):   # que falte un archivo opcional es normal, no un fallo
             return
-        tipo = type(e).__name__ if e is not None else "-"
+        tipo = type(e).__name__ if e is not None and not isinstance(e, str) else "-"   # un texto suelto es solo una nota
         clave = (contexto, tipo, str(e)[:120])
         n = _anotados.get(clave, 0) + 1
         _anotados[clave] = n
@@ -117,6 +117,7 @@ URL_FABRIC_META = "https://meta.fabricmc.net/v2"
 # Vacío = los modpacks por código quedan desactivados.
 URL_MODPACK_API = "https://pipo-modpacks.thmc41.workers.dev"
 DISCORD_APP_ID = "1586564302230266020"   # aplicación de Discord (discord.com/developers) de PipoLauncher
+DISCORD_IMAGEN_JUEGO = "minecraft"        # bloque de pasto: icono chico, solo mientras el juego está abierto
 DISCORD_IMAGEN = "head"                  # clave de la imagen subida en Rich Presence > Art Assets
 URL_MODRINTH = "https://api.modrinth.com/v2"
 HOSTS_MODS = ("cdn.modrinth.com",)   # los mods de un modpack solo se descargan desde acá
@@ -3122,16 +3123,64 @@ def nombre_de_servidor(guardados, host, puerto):
     return None
 
 
+def titulo_ventana_juego(pid):
+    """Título de la ventana de Minecraft del proceso 'pid' (solo Windows; en otros sistemas, None).
+    Minecraft lo cambia según donde estés: «Minecraft 1.20.1» en el menú, «Minecraft 1.20.1 - Un jugador /
+    Multijugador (…)» dentro de un mundo. No depende del idioma ni del formato del registro."""
+    if os.name != "nt" or not pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        hallados = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(hwnd, _lp):
+            p = wintypes.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+            if p.value == pid and u.IsWindowVisible(hwnd):
+                n = u.GetWindowTextLengthW(hwnd)
+                if n:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    u.GetWindowTextW(hwnd, buf, n + 1)
+                    hallados.append(buf.value)
+            return True
+        u.EnumWindows(cb, 0)
+        for t in hallados:
+            if t.startswith("Minecraft"):
+                return t
+        return None
+    except Exception as _err:
+        anotar_error("titulo_ventana_juego", _err)
+        return None
+
+
 class VigiaJuego:
     """Mira el registro propio del juego (logs\\latest.log de la carpeta de juego) para saber si el jugador está en
     el menú, en un mundo individual o en un servidor, y cada ~30 s le pregunta al servidor cuántos jugadores hay.
     Limitación: al salir de un servidor al menú el juego no deja nada escrito, así que se sigue mostrando el último
     servidor hasta que se entra a otro mundo o se cierra el juego."""
-    RE_CONECTA = re.compile(r"^\[[^\]]*\] \[(?:Render|Client) thread/INFO\]: Connecting to ([^,\s]+), (\d+)\s*$")
+    # Formatos reales del registro (las líneas de chat llevan «[CHAT]» y se descartan: nadie puede engañar al detector):
+    # vanilla: "[12:00:00] [Render thread/INFO]: Connecting to host, 25565"
+    # Forge:   "[27Dec2026 12:00:00.123] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to host, 25565"
+    #          (o con el nombre completo de la clase en vez de «minecraft/…»)
+    # Fabric:  "[12:00:00] [Render thread/INFO] (ConnectScreen) Connecting to host, 25565"
+    RE_CONECTA = re.compile(r"^\[[^\]]+\]\s*\[(?:Render thread|Client thread)/INFO\](?:\s*\[[^\]]*\]|\s*\([^)]*\))*"
+                            r":?\s*Connecting to ([^,\s]+), (\d+)\s*$")
+    RE_PARA_SOLO = re.compile(r"\[Server thread/INFO\][^\n]*?Stopping server\s*$")
 
     def __init__(self, ruta_log, ruta_servers, desde):
         self.ruta_log, self.ruta_servers, self.desde = ruta_log, ruta_servers, desde
-        self.modo = "menu"          # menu | solo | servidor
+        self._modo_log = "menu"     # lo que dice el registro: menu | solo | servidor
+        self._modo_titulo = None    # lo que dice el título de la ventana: solo | servidor
+        self._en_mundo = None       # título: True (hay mundo) / False (menú) / None (no se puede saber)
+        self._vio_sufijo = False
+        self._t_log = 0.0           # cuándo cambió por última vez el estado según el registro
         self.host = self.puerto = None
         self.nombre = None
         self.jugadores = None       # (en línea, máximo)
@@ -3139,19 +3188,48 @@ class VigiaJuego:
         self._ping_t = 0.0
         self._ping_ocupado = False
         self._gen = 0               # para descartar respuestas de un servidor anterior
+        self._anotado = None
+
+    @property
+    def modo(self):
+        """menu | solo | servidor, combinando el registro con el título de la ventana (el título tiene la última palabra)."""
+        if self._en_mundo is False and time.time() - self._t_log > 25:
+            return "menu"           # el título volvió a «Minecraft x.y.z»: se salió del mundo o del servidor
+        if self._en_mundo and self._modo_log == "menu":
+            return self._modo_titulo or "solo"   # hay un mundo abierto pero el registro no lo mostró
+        return self._modo_log
 
     def _linea(self, l):
+        if "[CHAT]" in l:
+            return
         m = self.RE_CONECTA.match(l)
         if m:
-            self.modo, self.host, self.puerto = "servidor", m.group(1), int(m.group(2))
+            self._modo_log, self.host, self.puerto = "servidor", m.group(1), int(m.group(2))
             self.nombre, self.jugadores, self._ping_t = None, None, 0.0
             self._gen += 1
+            self._t_log = time.time()
             self.nombre = nombre_de_servidor(servidores_guardados(self.ruta_servers), self.host, self.puerto)
         elif "Starting integrated minecraft server" in l:
-            self.modo, self.jugadores = "solo", None
+            self._modo_log, self.jugadores, self.host = "solo", None, None
             self._gen += 1
-        elif self.modo == "solo" and "[Server thread/INFO]: Stopping server" in l:
-            self.modo = "menu"
+            self._t_log = time.time()
+        elif self._modo_log == "solo" and self.RE_PARA_SOLO.search(l):
+            self._modo_log = "menu"
+            self._t_log = time.time()
+
+    def _mirar_titulo(self, pid):
+        t = titulo_ventana_juego(pid)
+        if t is None:
+            return None
+        if " - " in t:
+            self._vio_sufijo = True
+            self._en_mundo = True
+            self._modo_titulo = "servidor" if "multi" in t.lower() else "solo"
+            if self._modo_titulo == "servidor" and self._modo_log == "solo":
+                self._modo_log = "servidor"   # el título manda: el registro quedó viejo
+        elif self._vio_sufijo:   # las versiones muy viejas no muestran sufijo: solo se usa si alguna vez apareció
+            self._en_mundo = False
+        return t
 
     def leer(self):
         try:
@@ -3186,9 +3264,14 @@ class VigiaJuego:
         finally:
             self._ping_ocupado = False
 
-    def tick(self):
+    def tick(self, pid=None):
         self.leer()
-        if self.modo == "servidor" and not self._ping_ocupado and time.time() - self._ping_t > 30:
+        t = self._mirar_titulo(pid)
+        marca = (self.modo, t, self.host and self.nombre)
+        if marca != self._anotado:   # queda en launcher.log para poder revisar qué vio el launcher (sin IP)
+            self._anotado = marca
+            anotar_error("Discord", f"estado={self.modo}, título={t!r}, nombre={self.nombre!r}")
+        if self.modo == "servidor" and self.host and not self._ping_ocupado and time.time() - self._ping_t > 30:
             self._ping_t, self._ping_ocupado = time.time(), True
             threading.Thread(target=self._pingear, args=(self._gen, self.host, self.puerto), daemon=True).start()
 
@@ -3198,7 +3281,7 @@ class VigiaJuego:
             return "Mundo singleplayer"
         if self.modo == "servidor":
             t = self.nombre or "Servidor multijugador"
-            if self.jugadores:
+            if self.jugadores and self.host:
                 t += f" · {self.jugadores[0]}/{self.jugadores[1]}"
             return t
         return "En el menú del juego"
@@ -3218,8 +3301,8 @@ class PresenciaDiscord:
         self._canal = None
 
     # ----- uso desde la interfaz -----
-    def poner(self, details, state=None, inicio=None):
-        self._act = {"details": details, "state": state, "start": inicio}
+    def poner(self, details, state=None, inicio=None, icono=None):
+        self._act = {"details": details, "state": state, "start": inicio, "icono": icono}
         self.despertar()
 
     def despertar(self):
@@ -3310,6 +3393,9 @@ class PresenciaDiscord:
         if act:
             actividad = {"details": str(act["details"])[:128],
                          "assets": {"large_image": DISCORD_IMAGEN, "large_text": "PipoLauncher"}}
+            if act.get("icono"):
+                actividad["assets"]["small_image"] = act["icono"]
+                actividad["assets"]["small_text"] = "Minecraft"
             if act.get("state"):
                 actividad["state"] = str(act["state"])[:128]
             if act.get("start"):
@@ -5306,8 +5392,8 @@ def main():
 
         def presencia_juego():
             if cfg.get("discord", True):
-                vigia.tick()
-                discord.poner(titulo_juego, vigia.texto(), t_juego)
+                vigia.tick(proc.pid)
+                discord.poner(titulo_juego, vigia.texto(), t_juego, DISCORD_IMAGEN_JUEGO)
         presencia_juego()
 
         if registro is None:

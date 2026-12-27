@@ -11,6 +11,7 @@ env/
 .env
 .vscode/
 dist/
+.tmp.driveupload/
 initial-versions/
 *.egg-info/
 __MACOSX/
